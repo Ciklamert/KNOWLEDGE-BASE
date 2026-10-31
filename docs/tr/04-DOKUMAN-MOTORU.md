@@ -54,9 +54,14 @@ Doküman aranabilir olduktan sonra arka planda:
    "Refund Approval" (`BRAIN_CONCEPT_SIM`).
 3. Kavramlar, saklanmış kod vektörleri üzerinden **onları gerçekleştiren koda** bağlanır (ek API çağrısı yok).
 
-**Vektör önbelleği** her embedding'i model + metin başına bir kez saklar (`data/vectors.db`). Yeniden indeksleme,
-aynı dosyanın tekrar yüklenmesi veya yeni bir sürüm yalnızca gerçekten değişen metinler için API çağırır.
-`BRAIN_VECTOR_CACHE_DAYS` (180) gün kullanılmayan kayıtlar silinir.
+**Vektör deposu** her embedding'i model + metin başına bir kez saklar (`data/vectors.db`, int8); `docs.db`
+yalnızca referans tutar. Yeniden indeksleme, aynı dosyanın tekrar yüklenmesi veya yeni bir sürüm yalnızca gerçekten
+değişen metinler için API çağırır. Hiçbir indeksin kullanmadığı vektörler son kullanımdan `BRAIN_VECTOR_CACHE_DAYS`
+(180) gün sonra silinir.
+
+Metin bir kez saklanır: pasaj metinleri (200 bayttan uzunsa zlib ile sıkıştırılmış) `docs.db` içindedir; anahtar
+kelime indeksi (FTS5) metnin kopyasını tutmaz, yalnızca indeksi tutar ve BM25 sıralaması aynıdır. Dönüştürülmüş
+Markdown saklanmaz; **Markdown** önizlemesi orijinal dosyadan yeniden çevrilir.
 
 Arama sırasında soru tek bir kez embed edilir ve en fazla `BRAIN_EMBED_BUDGET` (3 sn) beklenir. Gecikirse arama
 anahtar kelime, kavram ve graflarla cevap verir; geç gelen vektör bir sonraki arama için saklanır.

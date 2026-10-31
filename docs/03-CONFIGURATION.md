@@ -50,8 +50,8 @@ Repositories and repository sets live in `repos.json` (another file: `BRAIN_REPO
 | `BRAIN_LLM_TIMEOUT` | `120` | live | Default seconds for one chat/embedding HTTP call. |
 | `BRAIN_EMBED_BATCH` | `64` | live | Texts per embedding request (document passages, code symbols). |
 | `BRAIN_EMBED_PARALLEL` | `4` | live | Parallel embedding requests while indexing. |
-| `BRAIN_VECTOR_CACHE` | `true` | live | Keep every embedding in data/vectors.db, keyed by model and text, so a text already embedded (re-index, re-upload, new version, branch overlay) never costs another API call. |
-| `BRAIN_VECTOR_CACHE_DAYS` | `180` | live | Remove cached embeddings not used for N days (0 = keep forever). About 1 KB per text at 1024 dimensions. |
+| `BRAIN_VECTOR_BACKEND` | `sqlite` | server | Vector store holding every embedding once (by model and text), so a text already embedded (re-index, re-upload, new version, branch overlay) never costs another API call or more space: sqlite (data/vectors.db) or package.module:Class for another store. |
+| `BRAIN_VECTOR_CACHE_DAYS` | `180` | live | Delete a stored embedding that no index uses any more (a deleted document, an old symbol, a question) N days after its last use (0 = keep). About 1 KB per text at 1024 dimensions. |
 | `BRAIN_AGENT_TOOL_CALLING` | `auto` | live | auto = use native tool calling, fall back if the gateway rejects it; native; off = one-shot with context. One of: `auto`, `native`, `off`. |
 
 ## Relevance
@@ -144,6 +144,7 @@ Repositories and repository sets live in `repos.json` (another file: `BRAIN_REPO
 | Key | Default | Restart | Meaning |
 |---|---|---|---|
 | `BRAIN_GIT_TIMEOUT` | `900` | live | Seconds for one git clone/fetch. |
+| `BRAIN_GIT_BLOBLESS` | `true` | live | Clone server-managed repositories without old file versions (git partial clone, --filter=blob:none): every commit is there, file contents only for what is checked out. A server that refuses it gets a full clone. Applies to new clones. |
 | `BRAIN_GITLAB_URL` | (empty) | live | Corporate GitLab base URL, e.g. https://gitlab.corp.local. Repositories can then be written as gitlab:group/project. |
 | `BRAIN_GITLAB_USER` | (empty) | live | User for HTTPS clone/fetch from BRAIN_GITLAB_URL (any name works with a token). |
 | `BRAIN_GITLAB_TOKEN` | (empty) | live | GitLab personal/project access token with read_repository. Secret: never shown by the UI. |

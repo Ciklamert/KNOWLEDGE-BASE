@@ -29,7 +29,13 @@ ready after 15 minutes the log says so and the Overview page shows why.
 - The code engine's query process restarts by itself on the next query; *Restart engine* on the Overview cards
   restarts either engine. The document engine finishes missing vectors and picture descriptions at every start and
   every 10 minutes.
-- `brain doctor` reports whether the OCR fallback is installed and how large the vector cache is.
+- `brain doctor` reports whether the OCR fallback is installed, the vector store (vectors, bytes, unused vectors,
+  references per kind) and the bytes per data folder, repository (clone, code graph) and branch overlay (worktree,
+  code graph); the **Overview** page shows the same (*Storage*), `GET /api/storage` returns it.
+- Disk space: a vector no index uses is deleted `BRAIN_VECTOR_CACHE_DAYS` after its last use, and the free pages of
+  `data/vectors.db` and `data/docs/docs.db` go back to the disk, once a day (also after an overlay is removed and
+  after **Re-index all**). The code engine's `data/cbm/*.db` files are deleted whole with their repository or
+  overlay.
 
 ## 3. Command line from other machines
 `brain.py` also runs on a developer machine that has this folder and Python 3.13: set `BRAIN_URL=http://brain:8765`

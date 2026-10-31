@@ -16,14 +16,16 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from . import codevec, jobs, providers
+from . import codevec, jobs, providers, storage, vectorstore
 from . import settings as cfg
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -144,15 +146,38 @@ def head(root: Path, ref: str = "HEAD") -> str:
     return git(root, "rev-parse", ref, timeout=60)
 
 
+def _rmtree(p: Path) -> None:
+    """Delete a folder, including git's read-only object files (Windows)."""
+    shutil.rmtree(p, onexc=lambda fn, path, _e: (os.chmod(path, stat.S_IWRITE), fn(path)))
+
+
+def clone(r: dict, root: Path, branch: str, log) -> None:
+    """Clone the tracked branch. BRAIN_GIT_BLOBLESS: a partial clone (--filter=blob:none) has every commit and tree
+    but fetches file contents only for the commits checked out (main and the overlay worktrees, which share its
+    object store); later fetches keep the filter. A server that refuses partial clone gets a full clone."""
+    args = ["clone", "--branch", branch, "--single-branch", "--no-tags", remote(r), str(root)]
+    if cfg.get("BRAIN_GIT_BLOBLESS"):
+        log(f"cloning {r['name']} ({branch}, blobless)")
+        if root.exists():
+            _rmtree(root)
+        try:
+            git(None, args[0], "--filter=blob:none", *args[1:], url=remote(r), repo=r)
+            return
+        except RuntimeError as exc:
+            log(f"{r['name']}: partial clone refused ({exc}); cloning everything")
+    else:
+        log(f"cloning {r['name']} ({branch})")
+    if root.exists():
+        _rmtree(root)
+    git(None, *args, url=remote(r), repo=r)
+
+
 def update_checkout(r: dict, log) -> Path:
     """Bring the checkout to the latest commit of the tracked branch."""
     root, branch = checkout(r), r["branch"]
     if managed(r):
         if not (root / ".git").exists():
-            log(f"cloning {r['name']} ({branch})")
-            if root.exists():
-                shutil.rmtree(root)
-            git(None, "clone", "--branch", branch, "--single-branch", "--no-tags", remote(r), str(root), url=remote(r), repo=r)
+            clone(r, root, branch, log)
         else:
             log(f"fetching {r['name']} ({branch})")
             git(root, "remote", "set-url", "origin", remote(r), timeout=60)
@@ -350,8 +375,8 @@ def refresh_stale() -> None:
         if time.time() - day > 86400:
             day = time.time()
             try:
-                from . import vcache
-                vcache.prune()
+                vectorstore.store().gc(cfg.get("BRAIN_VECTOR_CACHE_DAYS"))
+                storage.vacuum()
             except Exception:
                 pass
         minutes = cfg.get("BRAIN_SYNC_INTERVAL_MINUTES")
@@ -401,12 +426,12 @@ def index_branch(name: str, branch: str, log, base: str | None = None) -> dict:
     git(root, "worktree", "prune", timeout=60)
     git(root, "worktree", "add", "--detach", "--force", str(wt), f"origin/{branch}", timeout=600)
     res = providers.code().index(f"{r['name']}--{slug(branch)}", str(wt), log)
-    _vectors(res.get("project"), log)
     is_main = branch in r.get("mains", [])
     info = {"repo": r["name"], "branch": branch, "project": res.get("project"), "commit": head(wt),
             "path": str(wt), "indexed_at": time.time(), "main": is_main,
             "base": None if is_main else (base if base in mains(r) else base_of(r, branch, root, url))}
     _save_state(lambda d: d["branches"].__setitem__(f"{r['name']}@{branch}", info))
+    _vectors(info["project"], log)   # after the state: the vectors are filed under the overlay's repository and branch
     return info
 
 
@@ -425,6 +450,7 @@ def remove_branch(name: str, branch: str) -> None:
         except RuntimeError:
             shutil.rmtree(info["path"], ignore_errors=True)
         _save_state(lambda d: d["branches"].pop(key, None))
+        storage.vacuum()
 
 
 def request_branch(name: str, branch: str, reason: str = "manual", base: str | None = None) -> jobs.Job | None:

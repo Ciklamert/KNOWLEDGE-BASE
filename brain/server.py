@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import agents, auth, drift, jobs, llm, mcp, memory, providers, query, repos, search, srs, webhooks
+from . import agents, auth, codevec, drift, jobs, llm, mcp, memory, providers, query, repos, search, srs, storage, webhooks
 from . import settings as cfg
 
 UI = Path(__file__).parent / "ui"
@@ -66,6 +66,11 @@ def boot() -> None:
     def initial_sync():
         while code_job.state == "running":
             time.sleep(0.5)
+        if code_job.state == "done" and (cfg.data_dir() / "codevec").is_dir():
+            try:
+                jobs.start("startup", "Move code vectors to the vector store", lambda j: codevec.migrate(j.log), background=False)
+            except Exception as exc:
+                log.warning("code vectors not moved: %s", exc)
         if cfg.get("BRAIN_SYNC_ON_START") and repos.all_repos() and code_job.state == "done":
             repos.request_sync(None, "start-up")
         repos.refresh_stale()   # every repository at least every BRAIN_SYNC_INTERVAL_MINUTES (24 h)
@@ -179,6 +184,12 @@ def status():
                        "vision": cfg.get("BRAIN_VLM_MODEL") or None},
             "running": [j for j in jobs.recent(50) if j["state"] == "running"],
             "uptime": round(time.time() - STARTUP["started"])}
+
+
+@app.get("/api/storage")
+def storage_report():
+    """Bytes per data/ folder, per repository and overlay, and the vector store's counts (also `brain doctor`)."""
+    return storage.report()
 
 
 @app.get("/api/events")

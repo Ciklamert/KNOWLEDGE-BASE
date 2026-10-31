@@ -20,7 +20,7 @@ MCP or a REST API. The only outbound connection is to the organisation's **OpenA
  │ login and tokens · background jobs with progress · settings (.env) · repositories (repos.json)│
  │                                                                                             │
  │  search (no model call) ─┬─► code graph + code vectors ─► codebase-memory-mcp (native binary)│
- │  ask agent, guide ───────┤   multilingual code vectors  ─► data/codevec (corporate embeddings)│
+ │  ask agent, guide ───────┤   multilingual code vectors  ─► data/vectors.db (each vector once) │
  │  enhance-prompt agent ───┤                                                                  │
  │  requirements writer ────┴─► document graph ─────────────► built-in engine (SQLite, no LLM)  │
  │  branch drift · overlays · updates on merge, on pull and every 24 h · live UI updates         │
@@ -76,7 +76,7 @@ documents under **Documents** and connect your agents (`brain connect`). The ful
 | Command | Purpose |
 |---|---|
 | `brain serve` | start the server: UI, REST API, MCP, webhooks, both engines and the agents |
-| `brain doctor` | check Python, configuration, corporate API, code engine, SQLite full-text search, packages, git and repositories |
+| `brain doctor` | check Python, configuration, corporate API, code engine, SQLite full-text search, packages, git and repositories; bytes per data folder, repository and overlay |
 | `brain sync [REPO]` | update and re-index one repository, or all of them |
 | `brain search "…" [--scope all\|code\|semantic\|docs] [--detail brief\|normal\|full] [--set S] [--branch B]` | search from a terminal |
 | `brain ask "…" [--set S] [--branch B]` | ask a question |

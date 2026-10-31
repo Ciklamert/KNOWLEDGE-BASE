@@ -36,7 +36,7 @@ def main():
     check(f"python 3.13 ({sys.version.split()[0]})", sys.version_info[:2] == (3, 13))
     for mod in ("brain.settings", "brain.query", "brain.jobs", "brain.llm", "brain.auth", "brain.search", "brain.repos", "brain.drift", "brain.agents",
                 "brain.webhooks", "brain.mcp", "brain.server", "brain.codevec", "brain.srs", "brain.providers.codebase_memory", "brain.providers.docgraph",
-                "brain.providers.convert", "brain.vcache", "brain.ocr"):
+                "brain.providers.convert", "brain.vectorstore", "brain.storage", "brain.ocr"):
         try:
             importlib.import_module(mod)
             check(f"import {mod}", True)
@@ -208,7 +208,7 @@ def main():
     b = _llm.embed(["beta", "gamma"])
     cfg.update({"BRAIN_EMBEDDING_MODEL": "m2"})
     _llm.embed(["alpha"])
-    check("vector cache: only new texts reach the API, per model", sent == [2, 1, 1]
+    check("vector store: only new texts reach the API, per model", sent == [2, 1, 1]
           and abs(b[0][1] / b[0][0] - a[1][1] / a[1][0]) < 0.05, (sent, a, b))
     _llm._post = real_post
     cfg.update({"BRAIN_EMBEDDING_MODEL": "", "BRAIN_LLM_BASE_URL": ""})
@@ -348,7 +348,7 @@ def main():
     check("search returns the business rules with their limits",
           any(x["modality"] == "obligation" and "5.000 TL üzeri" in x["limits"] for x in r["rules"]), r["rules"])
     import numpy as _np
-    real_embed = dg.llm.embed
+    real_embed = dg.llm._embed_api
 
     def _fake(texts, timeout=None):   # "iade" and "refund" mean the same; everything else is unrelated
         out = []
@@ -357,9 +357,9 @@ def main():
             v[0 if ("iade" in f or "refund" in f) else 1 + int(hashlib.md5(f.encode()).hexdigest(), 16) % 15] = 1
             out.append(v.tolist())
         return out
-    dg.llm.embed = _fake
+    dg.llm._embed_api = _fake
     eng._embed_concepts()
-    dg.llm.embed = real_embed
+    dg.llm._embed_api = real_embed
     r = eng.search("refund approval", ["refund", "approval"], 5, 8, ["refund approval"])
     ent = {e["name"]: e for e in r["entities"]}
     check("aliases: a Turkish and an English concept that mean the same are joined",
@@ -522,6 +522,9 @@ def main():
           (v1, waited, v2))
     se.llm.embed = real_embed
     cfg.update({"BRAIN_EMBED_BUDGET": "3"})
+
+    import test_storage   # vector store, int8, migration, keyword index, vacuum, blobless clones
+    test_storage.run(check, _TMP)
 
     docs = sorted(p.name for p in (ROOT / "docs" / "decisions").glob("ADR-*.md"))
     check("architecture decision records present", len(docs) >= 27, len(docs))

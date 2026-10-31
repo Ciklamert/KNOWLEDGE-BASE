@@ -56,9 +56,11 @@ explicitly.
 
 **Cost.** The overlay's code graph is built from the whole worktree on the local CPU (about a minute per 5,000
 files, no API call), so calls between changed and unchanged files stay correct; later pushes re-parse only the
-changed files. Its code vectors cost almost nothing: every embedding is kept in the vector cache by model and text
-(`data/vectors.db`, `BRAIN_VECTOR_CACHE`), so the symbols the branch shares with the main branch, or with any other
-branch, are not sent to the API again. Only symbols the branch really changed are embedded.
+changed files. Its code vectors cost almost nothing: every embedding is kept once in the vector store by model and
+text (`data/vectors.db`), so the symbols the branch shares with the main branch, or with any other branch, are not
+sent to the API again and not stored again: the overlay adds references. Only symbols the branch really changed are
+embedded. The worktree shares its clone's git objects; when the overlay is removed, its references go and the
+database space is given back at once (incremental vacuum).
 
 **Lifecycle.** An overlay is removed with its branch, in three ways:
 1. **Webhook, at once.** A branch deletion arrives as a push whose new commit is all zeros: GitLab `after` =

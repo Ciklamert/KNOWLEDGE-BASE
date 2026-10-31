@@ -127,6 +127,7 @@ async function loadModels() {
     if (cur) sel.value = cur
   }
 }
+let STORAGE = {}   // /api/storage walks the data folder: fetched at most once a minute
 const STATE_LABEL = { ready: "ready", starting: "starting", error: "error", stopped: "stopped" }
 REFRESH.overview = async () => {
   const s = await loadStatus(); if (!s) return
@@ -137,12 +138,17 @@ REFRESH.overview = async () => {
     <span class="st ${st}">${STATE_LABEL[st] || st}</span></h3>${lines.map((l) => `<p>${l}</p>`).join("")}</div>`
   const projects = await api("/api/code/projects").catch(() => [])
   const p = s.pipeline || {}
+  if (!STORAGE.t || Date.now() - STORAGE.t > 60000) STORAGE = { t: Date.now(), r: await api("/api/storage").catch(() => null) }
+  const sr = STORAGE.r, mb = (n) => `${(n / 1048576).toFixed(1)} MB`
   $("#ov-cards").innerHTML = [
     card("Code graph", e.code.state, [esc(e.code.provider), esc(e.code.detail), `${fmt(projects.reduce((a, x) => a + (x.nodes || 0), 0))} symbols, ${fmt(projects.reduce((a, x) => a + (x.edges || 0), 0))} relationships`]),
     card("Document graph", e.docs.state, [esc(e.docs.provider), esc((e.docs.detail || "").split("\n")[0]), p.busy ? `processing: ${esc(p.message || "")}` : "idle"]),
     card("Corporate API", llm.state || "starting", [`chat: ${esc(s.models.default || "not set")}`, `embedding: ${esc(s.models.embedding || "not set")}${llm.dim ? ` (dim ${llm.dim})` : ""}`,
       `vision: ${esc(s.models.vision || "not set (images skipped)")}`]),
     card("Agents", s.ready ? "ready" : (llm.state === "error" ? "error" : "starting"), [`ask: ${esc(s.models.ask)}`, `enhance: ${esc(s.models.enhance)}`, `requirements: ${esc(s.models.srs)}`, `uptime ${fmt(s.uptime)} s`]),
+    sr ? card("Storage", "ready", [`${mb(sr.total)} in ${esc(sr.data_dir)}`, Object.entries(sr.folders).map(([k, v]) => `${esc(k)} ${mb(v)}`).join(" · "),
+      `vectors: ${fmt(sr.vectors.vectors)} (${mb(sr.vectors.bytes)}, ${fmt(sr.vectors.unreferenced)} unused), references: ${Object.entries(sr.vectors.refs).map(([k, v]) => `${fmt(v)} ${esc(k)}`).join(", ") || "none"}`,
+      ...sr.repos.map((r) => `${esc(r.name)}: clone ${mb(r.checkout)}, code graph ${mb(r.code_graph)}` + r.overlays.map((o) => `; ${esc(o.branch)} ${mb(o.worktree + o.code_graph)}`).join(""))]) : "",
   ].join("")
   const alerts = []
   for (const [k, v] of Object.entries(e)) if (v.state === "error") alerts.push(`<div class="alert"><b>${k === "code" ? "Code graph" : "Document graph"}:</b> ${esc((v.detail || "").split("\n")[0])}

@@ -50,16 +50,26 @@ streams it to the UI.
 ## 4. brain/llm.py
 `chat(messages, model, timeout, max_tokens, temperature, tools)` returns the assistant message (content,
 tool_calls; a message may carry a picture for the vision model) and adds the call's token usage to the current
-thread's meter (`start_meter()`, `read_meter()`). `embed(texts)` takes the vectors it has from the vector cache
-(`vcache`) and sends only the other texts, using `BRAIN_EMBEDDING_BASE_URL`/`_API_KEY` when set. `models()` lists `GET /models`
+thread's meter (`start_meter()`, `read_meter()`). `embed(texts)` takes the vectors it has from the vector store
+(`vectorstore`) and sends only the other texts, using `BRAIN_EMBEDDING_BASE_URL`/`_API_KEY` when set; `embed_ids(texts)`
+does the same but returns the vector ids (what the indexes keep as references). `models()` lists `GET /models`
 (cached for a minute). `check()` makes one tiny chat call and one embedding call and reports the real vector size.
 Errors are `LLMError` with the HTTP status, which the agent loop uses to detect gateways without tool calling. TLS:
 `BRAIN_CA_BUNDLE`, `BRAIN_VERIFY_TLS`; proxies from the environment are honoured.
 
-## 4b. brain/vcache.py and brain/ocr.py
-`vcache`: the persistent embedding cache `data/vectors.db` (SQLite; key = SHA-1 of model and text; int8 unit
-vector; day of last use). `get()`, `put()`, `prune()` (entries unused for `BRAIN_VECTOR_CACHE_DAYS`, called daily by
-`repos.refresh_stale()`), `stats()` (for `brain doctor`).
+## 4b. brain/vectorstore.py, brain/storage.py and brain/ocr.py
+`vectorstore` ([ADR-032](decisions/ADR-032-storage.md)): `key(model, text)` (SHA-256, the vector id), `quantise()`
+(int8 with a float32 step per vector), `scores()` (float32 query against int8 vectors, in blocks), the `VectorStore`
+protocol and `SQLiteStore` (`data/vectors.db`: table `vec` = id, step + int8 bytes, day of last use; table `ref` =
+kind, repo, branch, item, doc_id → id): `put()`, `get()`, `has()`, `link()` (references, optionally replacing those
+of a filter), `delete()` (references; their vectors count their days from now), `items()`, `matrix()` (cached per
+filter until a reference of that kind changes), `search()`, `vectors()`, `gc(days)` (unreferenced vectors older than
+`BRAIN_VECTOR_CACHE_DAYS`, called daily by `repos.refresh_stale()`), `stats()`; `store()` creates the configured
+backend (`BRAIN_VECTOR_BACKEND`: `sqlite` or `package.module:Class`).
+`storage`: `connect()` (WAL, `auto_vacuum=INCREMENTAL`, an older file switched with one `VACUUM`), `vacuum()`
+(incremental vacuum and WAL checkpoint of every own database), `z()` / `unz()` / `row_factory()` (texts over 200
+bytes zlib-compressed, read back as text), `report()` (bytes per data folder, per repository and overlay, vector
+counts; `brain doctor`, `GET /api/storage`).
 `ocr`: `available()` (RapidOCR importable and `BRAIN_OCR` not `off`), `read(bytes)` (the text lines above
 `BRAIN_OCR_MIN_SCORE`; one picture at a time; the engine is loaded on first use).
 
@@ -112,10 +122,13 @@ tests through TESTS edges and test paths.
 
 ## 8. brain/providers/docgraph.py
 The document engine ([ADR-002](decisions/ADR-002-document-graph.md)); no model call per chunk.
-- Storage: one SQLite file `data/docs/docs.db` (tables `docs`, `chunks` with an int8 `vec` column, the FTS5 table
-  `fts` (columns `body` and `stem`), `concepts` (with an int8 name vector), `mentions`, `links`, `rules`, `aliases`,
-  `cards`, `meta`, `seen` = picture descriptions by SHA-1 and who made them: vision, ocr or decor) plus the pictures
-  in `data/docs/assets/<doc>/`.
+- Storage: one SQLite file `data/docs/docs.db` (tables `docs` (with the document's language for the keyword index),
+  `chunks`, the contentless FTS5 table `fts` (columns `body` and `stem`, filled by `fts_row()`; `_fts_delete()` gives it
+  the same values again to delete a passage), `concepts`, `mentions`, `links`, `rules`, `aliases`, `cards`, `units`,
+  `refs`, `defs`, `meta`, `seen` = picture descriptions by SHA-1 and who made them: vision, ocr or decor; `text`
+  columns over 200 bytes zlib-compressed) plus the pictures in `data/docs/assets/<doc>/`. Passage and concept vectors
+  are in the vector store (kinds `passage`, with the document as `doc_id`, and `concept`). `_migrate()` brings a file
+  of the earlier format to this one at start, without API calls.
 - `fold()` (lower case, ı = i, accents removed) and `lower()` (lower case that keeps Turkish letters whole);
   `stem()` (Turkish: one case, plural or possessive suffix, one final vowel, consonant softening undone; English:
   Snowball), `concept_key()` (folded, a suffix
@@ -127,7 +140,7 @@ The document engine ([ADR-002](decisions/ADR-002-document-graph.md)); no model c
   two-word phrases used at least twice in a document, in any word form; `definitions_in()`: "Term: definition"
   lines and two-column glossary tables; `rules_in()`: requirement sentences typed obligation, prohibition,
   recommendation or limit with their limits (`PROHIBIT`, `OBLIGE`, `ADVISE`, `LIMIT`), and table rows with numbers.
-- `upload()`: keeps the original, converts it, stores the Markdown and pictures, indexes the passages, keyword index,
+- `upload()`: keeps the original, converts it, stores the pictures, indexes the passages, keyword index,
   concepts and links to and from other documents in one transaction (the document is searchable now), then starts
   `complete()` in the background. A document with the same name is replaced.
 - `complete()`: embeds the passages without a vector in batches (`BRAIN_EMBED_BATCH`, `BRAIN_EMBED_PARALLEL`) and
@@ -138,11 +151,11 @@ The document engine ([ADR-002](decisions/ADR-002-document-graph.md)); no model c
   index, concepts and rules); loops until nothing is left; then `_embed_concepts()` embeds the concept names in batches and `_alias()` records the concepts that mean
   the same (`BRAIN_CONCEPT_SIM`; recomputed locally when the setting changes). Runs at start-up too, so an
   interrupted or failed step is finished later, and every 10 minutes (`_every()`), so pictures waiting for the
-  hourly budget or a failed call continue by themselves. A different embedding model or dimension clears the vectors at start;
+  hourly budget or a failed call continue by themselves. A different embedding model or dimension removes the vector references at start;
   a stored index of an older analysis version is re-analysed from its passages (`reanalyse()`, no embedding of
   passages).
-- `search()`: FTS5 BM25 over the folded keywords and phrases, passage vectors (the query embedding is shared with the
-  code search), concept matches, fused by reciprocal rank; returns passages (`source` = document › section, page;
+- `search()`: FTS5 BM25 over the folded keywords and phrases, passage vectors from the vector store (the query
+  embedding is shared with the code search), concept matches, fused by reciprocal rank; returns passages (`source` = document › section, page;
   `doc`; `kind`; `matched`; `similarity`), the rules in them, concepts with definitions and aliases, and facts
   (sentences naming two concepts); the concept list comes from `_ppr()` (Personalized PageRank over the
   passage-concept graph built by `_mentions()`, cached until the index changes); `concept_vectors()` gives search the
@@ -153,8 +166,8 @@ The document engine ([ADR-002](decisions/ADR-002-document-graph.md)); no model c
   over the concept co-occurrence graph, named by the most mentioned concepts).
 - `graph()`, `labels()`: concepts named in at least two passages (in a small library all of them), the documents
   that name them, related concepts and document links; `delete()` removes everything derived, including pictures,
-  the original and the Markdown; `reindex()` converts and indexes every original again; `documents()`,
-  `pipeline()`, `markdown()`.
+  the original and the vector references; `reindex()` converts and indexes every original again, then gives the free
+  space back; `documents()`, `pipeline()`, `markdown()` (converts the original again: the Markdown is not stored).
 
 ## 8b. brain/providers/docgrammar.py
 The document grammar ([ADR-029](decisions/ADR-029-document-grammar.md)): `normalize_lines()` (inline article, paragraph
@@ -199,13 +212,12 @@ and Turkish stop-word lists plus `BRAIN_STOPWORDS_EXTRA`, scoring, Turkish suffi
 variants, concepts, language; `analyze(text)` and `summary(analysis)`.
 
 ## 11. brain/codevec.py
-The multilingual code vector index ([ADR-020](decisions/ADR-020-semantic-code-search.md)). `update(project)` embeds new
-and changed symbols (by content hash) in parallel batches (`BRAIN_EMBED_BATCH`, `BRAIN_EMBED_PARALLEL`,
-`BRAIN_CODE_VECTORS_MAX`) and
-reuses the rest; a different embedding model or dimension rebuilds the index. Storage:
-`data/codevec/<project>.npz` (model name, qualified names, hashes, int8 L2-normalised vectors: one byte per
-dimension). `search(query_vector, projects, k)` is a NumPy dot product; `vectors(hits)` returns the stored vectors
-of given hits (used for re-ranking without an API call); `remove()`.
+The multilingual code vector index ([ADR-020](decisions/ADR-020-semantic-code-search.md)). `update(project)` embeds
+the symbols whose text is not in the vector store yet in parallel batches (`BRAIN_EMBED_BATCH`, `BRAIN_EMBED_PARALLEL`,
+`BRAIN_CODE_VECTORS_MAX`) and replaces the project's references (kind `code`; `scope()` = a branch overlay's
+repository and branch, else the project with branch ""). `search(query_vector, projects, k)` is a NumPy dot product in
+the store; `vectors(hits)` returns the stored vectors of given hits (used for re-ranking without an API call);
+`remove()` deletes the references; `migrate()` moves `data/codevec/*.npz` files of the earlier format into the store.
 
 ## 12. brain/search.py
 `search()` runs the pipeline of [05](05-SEARCH-ASK-ENHANCE.md) §3: analysis, parallel recall (code engine,
@@ -238,7 +250,8 @@ appendix → `data/srs/output/<timestamp>-<title>.md` plus a `.json` with metada
 ## 15. brain/repos.py
 Registry and sets (the implicit set `all`), `resolve_scope()` (a branch overlay replaces its repository when
 `branch` matches), `git()` (token as an `http.extraHeader`, `GIT_TERMINAL_PROMPT=0`, no console window on
-Windows, credentials masked in errors, `BRAIN_GIT_TIMEOUT`), `update_checkout()`, `sync_repo()` (update, index,
+Windows, credentials masked in errors, `BRAIN_GIT_TIMEOUT`), `clone()` (blobless with `BRAIN_GIT_BLOBLESS`, a full
+clone when the server refuses), `update_checkout()`, `sync_repo()` (update, index,
 code vectors, stale memories, state), `sync_all()` (one at a time), `request_sync()` (starts at once; a request during a running
 update makes it run once more), `watch_local()` (re-indexes local checkouts whose tracked branch moved), `refresh_stale()` and `due()` (every
 repository at least every `BRAIN_SYNC_INTERVAL_MINUTES`, 24 hours by default),
@@ -248,7 +261,9 @@ repository at least every `BRAIN_SYNC_INTERVAL_MINUTES`, 24 hours by default),
 main a branch derives from: fewest commits not shared), `request_branch()` (one index job per branch at a time), `drop_branch()`,
 `reconcile_branches()` (after every update: `git ls-remote --heads`, removes overlays of deleted branches),
 `expire_branches()` and `expires_at()` (`BRAIN_BRANCH_TTL_DAYS`, counted from the last index or search; searches record
-`used_at` at most hourly), `state()` in `data/state.json`, `webhook_info()`, `overview()`.
+`used_at` at most hourly), `state()` in `data/state.json`, `webhook_info()`, `overview()`. The daily round of
+`refresh_stale()` also collects unused vectors and gives the database space back; `remove_branch()` gives it back at
+once.
 
 ## 16. brain/drift.py
 `check()` fetches `main` and the branch, finds the merge-base, counts commits behind, builds the file sets and the
@@ -274,7 +289,7 @@ with an overlay updates it), `LOG` (the last 50 deliveries).
 and instructions, `ping`, `tools/list`, `tools/call`; notifications get no reply, so the HTTP answer is 202).
 
 ## 19. brain/server.py
-`boot()` (webhook secrets, three start-up jobs, initial sync, the daily update and the local-pull watch), the `guard` middleware (public paths,
+`boot()` (webhook secrets, three start-up jobs, moving code vectors of the earlier format into the vector store, initial sync, the daily update and the local-pull watch), the `guard` middleware (public paths,
 `identify()`, CSRF header), every route of [06-API.md](06-API.md), and `main()` (log file, password guard for
 non-loopback addresses, the selector event loop on Windows, TLS, the `READY` announcer). `/api/events` streams
 the live-update counter as server-sent events.
@@ -288,7 +303,8 @@ page on every server event), `style.css` (light and dark colour tokens, responsi
 
 ## 21. tests/ and tools/
 `tests/mock_openai.py` (a fake corporate API: embeddings, tool calls, plans, picture descriptions), `tests/smoke_test.py` (the end-to-end test), `tests/test_static.py`
-(the static checks) ([15](15-TESTING.md)); `tools/gen_config.py` (writes `.env.example` and
+(the static checks), `tests/test_storage.py` (vector store, int8 precision, migration, keyword index, vacuum,
+blobless clones; also run by the static checks) ([15](15-TESTING.md)); `tools/gen_config.py` (writes `.env.example` and
 `docs/03-CONFIGURATION.md` from the schema; `--check` mode is used by the static test).
 
 ## 22. integrations/

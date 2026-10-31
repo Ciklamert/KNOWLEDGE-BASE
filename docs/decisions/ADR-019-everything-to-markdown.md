@@ -18,8 +18,9 @@
 - Formats: PDF, Word, PowerPoint, Excel, HTML, CSV/TSV, JSON, XML, RSS/Atom, Jupyter notebooks, EPUB, e-mail, zip,
   images, source code, configuration and text files (ADR-015 describes the rich-document converters).
 
-The Markdown is kept in `data/converted/` and can be opened from the Documents page (*Markdown*) and from every
-document passage in a result; the pictures go to the document engine, which has them described by the vision model.
+The Markdown is not stored (the passages hold the text; [ADR-032](ADR-032-storage.md)): it is converted again
+from the original in `data/originals/` when it is opened from the Documents page (*Markdown*) or from a document
+passage in a result; the pictures go to the document engine, which has them described by the vision model.
 The same conversion is offered without indexing (`POST /api/convert`), for example to load system requirements or a
 requirements format from a Word or PDF file.
 

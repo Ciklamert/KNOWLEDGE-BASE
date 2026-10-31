@@ -39,7 +39,8 @@ Sonraki güncellemelerde yalnızca değişen dosyalar yeniden işlenir. Hız: ka
 ## 3.3 Çok dilli kod vektörleri
 Kod motorunun kendi vektörleri İngilizce ağırlıklıdır; "müşteriye iade nasıl yapılır" sorusu `refund_payment`
 fonksiyonunu bulamaz. Bu yüzden AI-BRAIN her sembolün metnini **kurumsal çok dilli embedding modeliyle** (örneğin
-bge-m3) ayrıca vektöre çevirir (`data/codevec/`). Arama iki vektör kaynağını birleştirir.
+bge-m3) ayrıca vektöre çevirir (vektör deposu `data/vectors.db`; ana dalla aynı olan semboller dal katmanında
+yeniden saklanmaz). Arama iki vektör kaynağını birleştirir.
 
 Maliyet kontrolü:
 - yalnızca metni değişen semboller yeniden embed edilir;

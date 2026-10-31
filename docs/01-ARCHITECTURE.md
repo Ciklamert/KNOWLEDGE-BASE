@@ -17,12 +17,14 @@
 │ drift.py     branch vs. main analysis ────────────────────┤                                                   │
 │ mcp.py       MCP tools ───────────────────────────────────┤                                                   │
 │ codevec.py   multilingual code vector index ──────────────┤                                                   │
+│ vectorstore.py  every embedding stored once (data/vectors.db); indexes keep references                       │
+│ storage.py   own SQLite files (incremental vacuum, compressed text), size report                              │
 │ repos.py     pull, index, sets, overlays, local-pull watch, daily update ◄── webhooks.py, git hooks          │
 │                                                           ▼                                                   │
 │ providers/__init__.py      CodeGraph interface                      DocGraph interface                        │
 │ providers/codebase_memory.py ─────┐                    providers/docgraph.py + convert.py                    │
 │                                   │                      · documents → Markdown → passages (headings, pages)  │
-│                                   │                      · keywords (SQLite FTS5), vectors, concepts, links  │
+│                                   │                      · keywords (SQLite FTS5), concepts, links           │
 │                                   │                      · data/docs/docs.db + assets/, no LLM per chunk     │
 └───────────────────────────────────┼───────────────────────────────────────────────────────────────────────────┘
                                     ▼
@@ -51,6 +53,8 @@ server except git traffic to the configured git servers.
 | Document converter | `brain/providers/convert.py` | every document format → Markdown + pictures (the MarkItDown idea) |
 | Prompt analysis | `brain/query.py` | stop-words, ranked key terms, variants, concepts, language |
 | Code vectors | `brain/codevec.py` | multilingual code vector index with the corporate embedding model |
+| Vector store | `brain/vectorstore.py` | every embedding once, content-addressed (model + text), int8; references per index; search; garbage collection; pluggable backend |
+| Storage | `brain/storage.py` | AI-BRAIN's own SQLite files (WAL, incremental vacuum, compressed text columns) and the size report |
 | Search | `brain/search.py` | three-source search, relevance pipeline, Markdown rendering, evidence |
 | Agents | `brain/agents.py` | ask, enhance (any request: bug fix, new feature, refactor ...), project guide, query expansion, the shared tool loop and its tools (also used by MCP and REST) |
 | Requirements writer | `brain/srs.py` | software requirements in the user's own format from system requirements, a new idea or a topic, checked against the code and documents |
@@ -70,11 +74,13 @@ Every file is described in [16-CODEBASE.md](16-CODEBASE.md).
    `BRAIN_UI_PASSWORD` is empty.
 2. Repositories in `repos.json` without a webhook secret get one.
 3. Three jobs start in parallel: **Start code graph engine** (starts the warm MCP process, which loads the bundled
-   code model), **Start document graph engine** (opens `data/docs/docs.db`; then, in the background, embeds passages
+   code model), **Start document graph engine** (opens `data/docs/docs.db` and brings a file of an earlier format to
+   this one without API calls; then, in the background, embeds passages
    without a vector and describes pictures not described yet) and **Check corporate API** (one chat call and one
    embedding call; reports the real embedding size).
-4. When the code engine is ready and `BRAIN_SYNC_ON_START=true`, every repository is cloned or updated and
-   indexed (incrementally), and its multilingual code vectors are updated.
+4. When the code engine is ready, code vectors of the earlier per-project files (`data/codevec/*.npz`) move into the
+   vector store; then, with `BRAIN_SYNC_ON_START=true`, every repository is cloned or updated and indexed
+   (incrementally), and its multilingual code vectors are updated.
 5. `/api/status` reports `ready: true` when both engines and the corporate API are ready, and the log prints
    `READY`. The UI answers from the first second and shows every job with its progress and errors.
 6. Background loops: local checkouts are watched for pulls of their tracked branch (`BRAIN_WATCH_LOCAL_SECONDS`), and
@@ -111,7 +117,7 @@ format → IDs numbered, appendix added, saved under `data/srs/output/`. Details
 A webhook, a git hook after a pull, a pull noticed in a local checkout, a button, the CLI, MCP `sync_repo`, start-up
 or the daily schedule calls `repos.request_sync`, which starts the update at once; a request that arrives while the
 same repository is being updated makes that update run once more when it finishes. The job brings the checkout to
-the tracked branch (server-managed clone: `fetch` + `checkout -B` + `reset --hard`; local checkout: `pull --ff-only`
+the tracked branch (server-managed clone, blobless when `BRAIN_GIT_BLOBLESS=true`: `fetch` + `checkout -B` + `reset --hard`; local checkout: `pull --ff-only`
 only when clean and on the tracked branch), runs the code engine's incremental index, updates the multilingual code
 vectors of changed symbols, records the indexed commit in `data/state.json`, and removes branch overlays whose branch
 no longer exists on the server (`git ls-remote --heads`). Overlays also go when a webhook reports the branch
@@ -119,7 +125,7 @@ deleted, and after `BRAIN_BRANCH_TTL_DAYS` without use ([10](10-BRANCH-DRIFT.md)
 
 ### 3.6 Document upload
 UI or REST upload → the original is kept in `data/originals/` → the file is converted to Markdown with its pictures
-(`data/converted/<file>.md` keeps the Markdown) → split along headings into passages (text, tables by rows,
+(the Markdown is not stored; the preview and re-analysis convert the original again) → split along headings into passages (text, tables by rows,
 pictures), with section path and page → keyword index, concepts, document links: the document is **searchable at
 once, without any model call** → in the background: one batched embedding pass for the passage vectors, then the
 pictures: tiny or one-colour ones are skipped, a picture seen before (same bytes) reuses its description, the others
@@ -128,10 +134,15 @@ no vision model, the call fails or times out, or the budget is used up, local OC
 (optional, [14](14-OFFLINE-PACKAGING.md) §1) and the vision model adds its description later. What waits is retried
 every 10 minutes. The **Documents** page shows passages, vectors and described pictures per document, updated live.
 
-### 3.6b The vector cache
-Every embedding goes through `llm.embed`, which first looks in `data/vectors.db`: one int8 vector per embedding
-model and text (SHA-1). Re-indexing, re-uploads, new document versions and branch overlays therefore send only the
-texts that really changed to the API. Unused entries are removed after `BRAIN_VECTOR_CACHE_DAYS`.
+### 3.6b The vector store
+Every embedding goes through `llm.embed`, which first asks the vector store (`brain/vectorstore.py`,
+`data/vectors.db`): one int8 vector per embedding model and text (id = SHA-256 of both), stored once whoever uses it.
+Document passages, concept names and the code symbols of every repository and branch overlay keep only references
+(kind, repository, branch, document, item → id). Re-indexing, re-uploads, new document versions and branch overlays
+therefore send only the texts that really changed to the API and add no second copy. A vector no reference uses
+(a deleted document, a changed symbol, a question) is deleted `BRAIN_VECTOR_CACHE_DAYS` after its last use by the
+daily clean-up, which then gives the free pages of AI-BRAIN's SQLite files back to the disk (incremental vacuum;
+also after an overlay is removed and after **Re-index all**). [ADR-032](decisions/ADR-032-storage.md)
 
 ### 3.7 Live UI
 Every job step, document change, repository or settings change, and webhook delivery increases one change counter
@@ -145,21 +156,20 @@ Everything lives under `BRAIN_DATA_DIR` (default `data/` in the install folder).
 
 | Path | Contents | Safe to delete? |
 |---|---|---|
-| `cbm/<project>.db` | code graph, BM25 index and local code vectors per repository or branch overlay | yes: rebuilt by the next sync |
-| `codevec/<project>.npz` | multilingual code vectors (int8) per repository or overlay | yes: rebuilt by the next sync (one embedding pass) |
-| `repos/<name>/` | server-managed clones | yes: cloned again |
-| `worktrees/<repo>--<branch>/` | branch overlay checkouts | remove overlays in the UI first |
-| `docs/docs.db` | the document engine: passages, keyword index, vectors, concepts, links | yes, if `originals/` is kept: **Re-index all** rebuilds it |
+| `cbm/<project>.db` | code graph, BM25 index and local code vectors per repository or branch overlay (the code engine's own files) | yes: rebuilt by the next sync |
+| `repos/<name>/` | server-managed clones (blobless: every commit, file contents only for what is checked out) | yes: cloned again |
+| `worktrees/<repo>--<branch>/` | branch overlay checkouts (they share their clone's git objects) | remove overlays in the UI first |
+| `docs/docs.db` | the document engine: passages (texts over 200 bytes zlib-compressed), keyword index (no copy of the text), concepts, links, references to the passage and concept vectors | yes, if `originals/` is kept: **Re-index all** rebuilds it |
 | `docs/assets/` | the pictures of each document | with `docs.db` |
-| `vectors.db` | the embedding cache (model + text → vector) | yes: the next embeddings call the API again |
-| `originals/` | uploaded files exactly as received | **keep**: the source for re-indexing |
-| `converted/` | the Markdown each document was converted to | yes (re-created by re-indexing) |
+| `vectors.db` | the vector store: every embedding once (model + text → int8 vector) and the references of every index (passages, concepts, code of each repository and overlay) | yes: every vector is embedded again by the API (the indexes notice the missing references) |
+| `originals/` | uploaded files exactly as received | **keep**: the source for re-indexing and the Markdown preview |
 | `srs/templates/`, `srs/output/` | the user's requirements formats and written specifications | keep |
 | `state.json` | indexed commit per repository, branch overlays | yes |
 | `logs/` | `server.log`, `codebase-memory.log` | yes |
 | `.secret_key` | cookie signing key when `BRAIN_SECRET_KEY` is empty | yes (everyone is logged out) |
 
-A backup is a copy of `data/`, `.env` and `repos.json`.
+A backup is a copy of `data/`, `.env` and `repos.json`. `brain doctor`, the **Overview** page and
+`GET /api/storage` show the bytes per folder, per repository and branch overlay, and the vector store's counts.
 
 ## 5. Folder layout
 ```
@@ -174,7 +184,7 @@ brain/                               the server
   providers/                         codebase_memory.py, docgraph.py, convert.py
   ui/                                index.html, app.js, style.css, vendor/force-graph.min.js
 integrations/                        AGENTS.brain.md, claude-code/brain-enhance.md
-tests/                               mock_openai.py, smoke_test.py, test_static.py
+tests/                               mock_openai.py, smoke_test.py, test_static.py, test_storage.py, eval/
 tools/                               gen_config.py (generates .env.example and docs/03-CONFIGURATION.md)
 docs/                                this documentation and decisions/
 ```
@@ -187,7 +197,8 @@ Created at run time: `.venv/`, `.env`, `repos.json`, `data/`.
    one search used by every function, one tool implementation behind MCP, REST and the agents.
 3. **Degrade, never block.** Every model step has a fallback (pictures: local OCR); every long step is a background
    job with visible progress and errors; a failed embedding or picture step is finished later.
-4. **Never pay twice.** An embedding or a picture description is computed once per text or picture and reused.
+4. **Never pay twice, never store twice.** An embedding or a picture description is computed once per text or
+   picture and reused; a vector is stored once, whoever uses it.
 5. **Interfaces at the seams.** Engine-specific code lives only in `brain/providers/`.
 6. **Local state only.** SQLite and plain files; a backup is a folder copy.
 7. **Evidence first.** Every answer, prompt and specification is built from search results that are shown with it.

@@ -77,7 +77,7 @@ Sunucuda ve `BRAIN_URL` + `BRAIN_API_TOKEN` ayarlı herhangi bir geliştirici ma
 | Komut | Ne yapar |
 |---|---|
 | `brain serve` | Sunucuyu başlatır |
-| `brain doctor` | Kurulumu kontrol eder (Python, API, kod motoru, paketler, OCR, vektör önbelleği, repolar) |
+| `brain doctor` | Kurulumu kontrol eder (Python, API, kod motoru, paketler, OCR, vektör deposu, repolar, `data/` boyutları) |
 | `brain search "..."` / `brain ask "..."` / `brain enhance "..." --path .` | Arama, soru, prompt (`--path` ile dal kayması notları) |
 | `brain guide "konu"` | Proje rehberi |
 | `brain sync [repo]` | Güncelleme |

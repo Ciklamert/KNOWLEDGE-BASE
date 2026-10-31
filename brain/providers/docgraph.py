@@ -5,7 +5,8 @@ embedding pass, even on a slow corporate API:
   * structure  every document becomes Markdown (convert.py) and is split along its headings into passages: text,
                table (split by rows, header repeated) and picture passages, each with its heading path and page;
   * keywords   SQLite FTS5 (BM25) over the passages, with Turkish/English diacritics folded (ş=s, ı=i, ü=u ...);
-  * vectors    one embedding per passage with the corporate embedding model, in batches (int8, in the same file);
+  * vectors    one embedding per passage with the corporate embedding model, in batches, kept in the vector store
+               (vectorstore.py; this file holds only the references);
   * concepts   the idea of Microsoft's LazyGraphRAG: concepts come from classical text analysis, not from an LLM:
                multi-word names in capitals ("Payment Gateway"), acronyms (KDV), code identifiers, quoted terms,
                glossary entries ("Term: definition", two-column glossary tables) and phrases repeated in a document
@@ -27,7 +28,9 @@ embedding pass, even on a slow corporate API:
 Search (no chat call): BM25 + vectors + concept graph, fused by reciprocal rank; the answer carries the passages with
 their document, section and page, the business rules in them, the concepts with their definitions and aliases, and
 facts (sentences that join two concepts).
-Everything lives in one SQLite file, data/docs/docs.db, plus the pictures in data/docs/assets/.
+Everything lives in one SQLite file, data/docs/docs.db (texts longer than 200 bytes zlib-compressed; the keyword index
+stores no copy of the text), plus the pictures in data/docs/assets/, the uploaded files in data/originals/ and the
+vectors in the vector store. The converted Markdown is not kept: it is made again from the original when needed.
 """
 from __future__ import annotations
 
@@ -46,19 +49,19 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import jobs, llm, ocr as _ocr, query as qa
+from .. import jobs, llm, ocr as _ocr, query as qa, storage, vectorstore
 from .. import settings as cfg
+from ..storage import z
 from . import DocGraph, convert, docgrammar as dgr
 
 SCHEMA = """
-PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS docs(id TEXT PRIMARY KEY, name TEXT UNIQUE, status TEXT, error TEXT, chunks INT DEFAULT 0,
-  pictures INT DEFAULT 0, described INT DEFAULT 0, chars INT DEFAULT 0, updated REAL);
+  pictures INT DEFAULT 0, described INT DEFAULT 0, chars INT DEFAULT 0, updated REAL, turkish INT);
 CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, doc TEXT, ord INT, kind TEXT, path TEXT, page INT,
-  text TEXT, asset TEXT, vec BLOB);
+  text TEXT, asset TEXT);
 CREATE INDEX IF NOT EXISTS chunks_doc ON chunks(doc);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, stem, tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, stem, content='', tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS cards(doc TEXT PRIMARY KEY, language TEXT, summary TEXT, dates TEXT, versions TEXT,
   numbers TEXT, effective TEXT, sig BLOB, near TEXT);
 CREATE TABLE IF NOT EXISTS concepts(id INTEGER PRIMARY KEY, key TEXT UNIQUE, name TEXT, kind TEXT, definition TEXT);
@@ -198,6 +201,12 @@ def rules_in(kind: str, text: str) -> list[dict]:
     return out
 
 
+def fts_row(name: str, path: str, text: str, turkish) -> tuple[str, str]:
+    """The keyword-index columns of a passage: folded words and their stems, of document name, section and text."""
+    full = f"{name} {path} {text}"
+    return fold(full), stemmed(full, bool(turkish))
+
+
 def _turkish(text: str) -> bool:
     return qa.analyze(text[:4000])["language"] in ("tr", "mixed")
 
@@ -290,9 +299,9 @@ def title_key(name: str) -> str:
     return " ".join(re.sub(r"[-_.]+", " ", fold(Path(name).stem)).split())
 
 
-def _quantise(m: np.ndarray) -> np.ndarray:
-    m = m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-9)
-    return np.clip(np.round(m * 127), -127, 127).astype(np.int8)
+def _etext(name: str, path: str, text: str) -> str:
+    """The text a passage is embedded as: document, section path, passage."""
+    return f"{name} › {path}\n{text}"[:2000]
 
 
 # ---------------------------------------------------------------- structure: Markdown -> passages
@@ -442,7 +451,6 @@ class Provider(DocGraph):
         self.lock = threading.RLock()
         self.db: sqlite3.Connection | None = None
         self.activity = {"busy": False, "message": "idle"}
-        self._matrix: tuple[int, np.ndarray, np.ndarray] | None = None   # (version, chunk ids, int8 vectors)
         self._graph: tuple | None = None   # (version, passage-concept graph as arrays) for Personalized PageRank
         self._themes: tuple | None = None   # (version, themes)
         self._cards: tuple | None = None    # (version, document cards)
@@ -452,8 +460,8 @@ class Provider(DocGraph):
     # ---------------------------------------------------------------- life cycle
     def start(self) -> None:
         with self.lock:
-            self.db = sqlite3.connect(self.dir / "docs.db", check_same_thread=False)
-            self.db.row_factory = sqlite3.Row
+            self.db = storage.connect(self.dir / "docs.db")
+            self.db.row_factory = storage.row_factory({"text"})
             self.db.executescript(SCHEMA)
             if "stem" not in [d[0] for d in self.db.execute("SELECT * FROM fts LIMIT 0").description]:
                 self.db.execute("DROP TABLE fts")   # an index without the stemmed column: rebuilt by reanalyse()
@@ -463,12 +471,11 @@ class Provider(DocGraph):
             for col in RULE_SLOTS:
                 if col not in have:
                     self.db.execute(f"ALTER TABLE rules ADD COLUMN {col} {'INT' if col == 'unit' else 'TEXT'}")
-            if "vec" not in [r[1] for r in self.db.execute("PRAGMA table_info(concepts)")]:
-                self.db.execute("ALTER TABLE concepts ADD COLUMN vec BLOB")
+            self._migrate()
             model = f"{cfg.get('BRAIN_EMBEDDING_MODEL')}|{cfg.get('BRAIN_EMBEDDING_DIM')}"
             if self._meta("embedding") != model:   # vectors of another model are not comparable: embed again
-                self.db.execute("UPDATE chunks SET vec = NULL")
-                self.db.execute("UPDATE concepts SET vec = NULL")
+                vectorstore.store().delete("passage")
+                vectorstore.store().delete("concept")
                 self.db.execute("DELETE FROM aliases")
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES ('embedding', ?)", (model,))
             self.db.commit()
@@ -478,6 +485,68 @@ class Provider(DocGraph):
         if stale:
             self.reanalyse()   # concepts and rules from the stored passages; text and vectors are kept
         threading.Thread(target=self._every, daemon=True, name="docgraph-complete").start()
+
+    def _migrate(self) -> None:
+        """Bring a docs.db of the earlier format to this one, without any API call: passage and concept vectors move
+        to the vector store (references stay here), long texts are compressed, the keyword index drops its copy of
+        the text, data/converted/ is deleted, the file is compacted. Runs once."""
+        db = self.db
+        if self._meta("storage") == "1":
+            return
+        model = (self._meta("embedding") or cfg.get("BRAIN_EMBEDDING_MODEL")).split("|")[0]
+        store = vectorstore.store()
+        if "vec" in [r[1] for r in db.execute("PRAGMA table_info(chunks)")]:
+            rows = db.execute("""SELECT c.id, c.doc, c.path, c.text, c.vec, d.name FROM chunks c JOIN docs d ON d.id = c.doc
+                                 WHERE c.vec IS NOT NULL""").fetchall()
+            ids = [vectorstore.key(model, _etext(r["name"], r["path"], r["text"])) for r in rows]
+            store.put({k: np.frombuffer(r["vec"], dtype=np.int8) / 127.0 for k, r in zip(ids, rows)})
+            for doc in {r["doc"] for r in rows}:
+                store.link("passage", [(r["id"], k) for k, r in zip(ids, rows) if r["doc"] == doc], doc_id=doc)
+            db.execute("ALTER TABLE chunks DROP COLUMN vec")
+        if "vec" in [r[1] for r in db.execute("PRAGMA table_info(concepts)")]:
+            rows = db.execute("SELECT id, name, vec FROM concepts WHERE vec IS NOT NULL").fetchall()
+            ids = [vectorstore.key(model, r["name"]) for r in rows]
+            store.put({k: np.frombuffer(r["vec"], dtype=np.int8) / 127.0 for k, r in zip(ids, rows)})
+            store.link("concept", [(r["id"], k) for k, r in zip(ids, rows)])
+            db.execute("ALTER TABLE concepts DROP COLUMN vec")
+        for table, key in (("chunks", "id"), ("units", "id"), ("rules", "id"), ("defs", "id"), ("seen", "sha")):
+            rows = db.execute(f"SELECT {key}, text FROM {table} WHERE typeof(text) = 'text' AND length(CAST(text AS BLOB)) > ?",
+                              (storage.ZMIN,)).fetchall()
+            db.executemany(f"UPDATE {table} SET text = ? WHERE {key} = ?", [(z(r[1]), r[0]) for r in rows])
+        if "turkish" not in [r[1] for r in db.execute("PRAGMA table_info(docs)")]:
+            db.execute("ALTER TABLE docs ADD COLUMN turkish INT")
+        for doc, name in db.execute("SELECT id, name FROM docs WHERE turkish IS NULL").fetchall():   # as at upload
+            conv = cfg.data_dir() / "converted" / f"{name}.md"
+            md = conv.read_text(encoding="utf-8") if conv.exists() else "\n\n".join(
+                r[0] for r in db.execute("SELECT text FROM chunks WHERE doc = ? ORDER BY ord", (doc,)))
+            db.execute("UPDATE docs SET turkish = ? WHERE id = ?", (_turkish(md), doc))
+        if "content=''" not in db.execute("SELECT sql FROM sqlite_master WHERE name = 'fts'").fetchone()[0]:
+            db.execute("DROP TABLE fts")   # the index kept its own copy of every text
+            db.executescript(SCHEMA)
+            self._fill_fts(db)
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('storage', '1')")
+        db.commit()
+        db.execute("VACUUM")
+        conv = cfg.data_dir() / "converted"
+        if conv.is_dir():
+            for f in conv.glob("*"):
+                f.unlink()
+            conv.rmdir()
+
+    def _fill_fts(self, db: sqlite3.Connection) -> None:
+        """The keyword index of every passage."""
+        rows = db.execute("SELECT c.id, c.path, c.text, d.name, d.turkish FROM chunks c JOIN docs d ON d.id = c.doc").fetchall()
+        db.executemany("INSERT INTO fts(rowid, body, stem) VALUES (?, ?, ?)", [(r[0], *fts_row(r[3], r[1], r[2], r[4])) for r in rows])
+
+    @staticmethod
+    def _fts_delete(db: sqlite3.Connection, ids: list[int]) -> None:
+        """Remove passages from the keyword index. It keeps no copy of the text, so the values it was given are made
+        again from the passage (BM25 statistics stay exact). fold() and stem() therefore never change without a new
+        ANALYSIS, whose reanalyse() rebuilds the index."""
+        rows = db.execute(f"""SELECT c.id, c.path, c.text, d.name, d.turkish FROM chunks c JOIN docs d ON d.id = c.doc
+                              WHERE c.id IN ({','.join('?' * len(ids)) or 'NULL'})""", ids).fetchall()
+        db.executemany("INSERT INTO fts(fts, rowid, body, stem) VALUES ('delete', ?, ?, ?)",
+                       [(r[0], *fts_row(r[3], r[1], r[2], r[4])) for r in rows])
 
     def _every(self) -> None:
         """complete() at start, then every 10 minutes: finishes what waited for the API (a failed or slow call, the
@@ -526,7 +595,6 @@ class Provider(DocGraph):
         (cfg.path("originals") / name).write_bytes(data)
         pack = convert.convert(name, data)
         md = pack.text
-        (cfg.path("converted") / f"{name}.md").write_text(md, encoding="utf-8")
         doc = "doc-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
         self.delete([doc], keep_files=True)
         folder = self.assets / doc
@@ -547,14 +615,13 @@ class Provider(DocGraph):
         others = {title_key(r["name"]): r["id"] for r in self._q("SELECT id, name FROM docs")}
         with self.lock:
             db = self.db
-            db.execute("INSERT INTO docs(id, name, status, chunks, pictures, chars, updated) VALUES (?,?,?,?,?,?,?)",
-                       (doc, name, "processing", len(parts), sum(p["kind"] == "picture" for p in parts), len(md), time.time()))
             rows, turkish = [], _turkish(md)
+            db.execute("INSERT INTO docs(id, name, status, chunks, pictures, chars, updated, turkish) VALUES (?,?,?,?,?,?,?,?)",
+                       (doc, name, "processing", len(parts), sum(p["kind"] == "picture" for p in parts), len(md), time.time(), turkish))
             for n, p in enumerate(parts):
                 cur = db.execute("INSERT INTO chunks(doc, ord, kind, path, page, text, asset) VALUES (?,?,?,?,?,?,?)",
-                                 (doc, n, p["kind"], p["path"], p["page"], p["text"], p["asset"]))
-                body = f"{name} {p['path']} {p['text']}"
-                db.execute("INSERT INTO fts(rowid, body, stem) VALUES (?, ?, ?)", (cur.lastrowid, fold(body), stemmed(body, turkish)))
+                                 (doc, n, p["kind"], p["path"], p["page"], z(p["text"]), p["asset"]))
+                db.execute("INSERT INTO fts(rowid, body, stem) VALUES (?, ?, ?)", (cur.lastrowid, *fts_row(name, p["path"], p["text"], turkish)))
                 rows.append((cur.lastrowid, p["kind"], p["text"]))
             self._analyse(db, rows, md)
             self._grammar(db, doc, name, md, rows)
@@ -595,7 +662,7 @@ class Provider(DocGraph):
                 db.execute("INSERT OR IGNORE INTO mentions SELECT id, ? FROM concepts WHERE key = ?", (cid, key))
             for r in rules_in(kind, text):
                 db.execute("INSERT INTO rules(chunk, kind, modality, text, limits) VALUES (?,?,?,?,?)",
-                           (cid, r["kind"], r["modality"], r["text"], "; ".join(r["limits"])))
+                           (cid, r["kind"], r["modality"], z(r["text"]), "; ".join(r["limits"])))
 
     def reanalyse(self) -> None:
         """Rebuild concepts, mentions, rules and aliases from the stored passages after the analysis changed; the
@@ -603,16 +670,14 @@ class Provider(DocGraph):
         with self.lock:
             db = self.db
             db.executescript("DELETE FROM mentions; DELETE FROM concepts; DELETE FROM rules; DELETE FROM aliases; "
-                             "DELETE FROM fts; DELETE FROM cards; DELETE FROM units; DELETE FROM refs; DELETE FROM defs;")
+                             "INSERT INTO fts(fts) VALUES ('delete-all'); DELETE FROM cards; DELETE FROM units; DELETE FROM refs; DELETE FROM defs;")
+            vectorstore.store().delete("concept")
+            self._fill_fts(db)
             for doc, name in db.execute("SELECT id, name FROM docs").fetchall():
                 rows = db.execute("SELECT id, kind, text, path FROM chunks WHERE doc = ? ORDER BY ord", (doc,)).fetchall()
                 md = "\n\n".join(r[2] for r in rows)
-                turkish = _turkish(md)
-                db.executemany("INSERT INTO fts(rowid, body, stem) VALUES (?, ?, ?)",
-                               [(r[0], fold(f"{name} {r[3]} {r[2]}"), stemmed(f"{name} {r[3]} {r[2]}", turkish)) for r in rows])
                 self._analyse(db, [tuple(r[:3]) for r in rows], md)
-                conv = cfg.path("converted") / f"{name}.md"   # the converted Markdown keeps headings and page markers
-                self._grammar(db, doc, name, conv.read_text(encoding="utf-8") if conv.exists() else md, [tuple(r[:3]) for r in rows])
+                self._grammar(db, doc, name, self._converted(name) or md, [tuple(r[:3]) for r in rows])
                 self._card(db, doc, md)
             db.execute("INSERT OR REPLACE INTO meta VALUES ('analysis', ?)", (ANALYSIS,))
             db.commit()
@@ -636,7 +701,7 @@ class Provider(DocGraph):
             first = next((l for l in lines[u["start"]:u["end"]] if l.strip() and not l.startswith("<!--")), "")
             cur = db.execute("INSERT INTO units(doc, ord, parent, kind, key, label, title, path, page, text, chunk) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                              (doc, u["i"], ids.get(u["parent"]), u["kind"], u["key"], u["label"], u["title"], u["path"], u["page"],
-                              body, chunk_of(first) or chunk_of(" ".join(body.split()[3:20]))))
+                              z(body), chunk_of(first) or chunk_of(" ".join(body.split()[3:20]))))
             ids[u["i"]] = cur.lastrowid
             by_key.setdefault(u["key"], cur.lastrowid)
 
@@ -674,7 +739,7 @@ class Provider(DocGraph):
                                (doc, ids[u["i"]], r["kind"], r["key"], r["raw"][:200], target, kind))
             for term, text in dgr.find_definitions(own, in_defs):
                 db.execute("INSERT INTO defs(doc, unit, term, key, text) VALUES (?,?,?,?,?)",
-                           (doc, ids[u["i"]], term, concept_key(term, turkish), text[:600]))
+                           (doc, ids[u["i"]], term, concept_key(term, turkish), z(text[:600])))
         # statements: slots for the rules found in the passages, user stories, acceptance criteria
         spans = sorted(((u["start"], u["end"], ids[u["i"]], u["lvl"]) for u in units), key=lambda x: -x[3])
         folded_lines = [fold(l) for l in lines]
@@ -698,7 +763,7 @@ class Provider(DocGraph):
         for st in extra:
             db.execute("INSERT INTO rules(chunk, kind, modality, text, limits, actor, action, object, condition, exception, unit, confidence) "
                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                       (chunk_of(st["text"]), st["kind"], st["modality"], st["text"][:500], "", st["actor"], st["action"], st["object"],
+                       (chunk_of(st["text"]), st["kind"], st["modality"], z(st["text"][:500]), "", st["actor"], st["action"], st["object"],
                         st["condition"], st["exception"], unit_of(st["text"]), st["confidence"]))
         # references become graph links: a "reference" concept joins the referring passage and the referred one, so
         # Personalized PageRank follows "5 inci madde", "Section 3.1" and "REQ-004" like any shared concept
@@ -918,7 +983,7 @@ class Provider(DocGraph):
                     self.db.execute("DELETE FROM aliases")
                     self.db.execute("INSERT OR REPLACE INTO meta VALUES ('alias_sim', ?)", (th,))
                     self.db.commit()
-                self._alias([int(c) for c in self._concept_matrix()[0]])
+                self._alias([int(c) for c in vectorstore.store().items("concept")])
             while True:
                 api = bool(cfg.get("BRAIN_EMBEDDING_MODEL") and cfg.get("BRAIN_LLM_BASE_URL"))
                 vectors = self._embed_missing() if api else 0
@@ -932,25 +997,28 @@ class Provider(DocGraph):
 
     def _embed_missing(self) -> int:
         """Embeds the passages without a vector; returns how many (-1 when the API failed: tried again later)."""
-        rows = self._q("""SELECT c.id, c.text, c.path, d.name FROM chunks c JOIN docs d ON d.id = c.doc
-                          WHERE c.vec IS NULL AND c.text != ''""")
+        store = vectorstore.store()
+        have = store.items("passage")
+        rows = [r for r in self._q("""SELECT c.id, c.doc, c.text, c.path, d.name FROM chunks c JOIN docs d ON d.id = c.doc
+                                      WHERE c.text != ''""") if str(r["id"]) not in have]
         batch = max(1, cfg.get("BRAIN_EMBED_BATCH"))
         groups = [rows[i:i + batch] for i in range(0, len(rows), batch)]
         done, failed = [0], []
 
         def work(group):
             try:
-                vecs = llm.embed([f"{r['name']} › {r['path']}\n{r['text']}"[:2000] for r in group])
+                ids = llm.embed_ids([_etext(r["name"], r["path"], r["text"]) for r in group])
             except llm.LLMError as exc:
                 self._say(f"vectors postponed: {exc}")
                 failed.append(exc)
                 return
-            q = _quantise(np.asarray(vecs, dtype=np.float32))
-            with self.lock:
-                self.db.executemany("UPDATE chunks SET vec = ? WHERE id = ?", [(v.tobytes(), r["id"]) for v, r in zip(q, group)])
-                self.db.commit()
+            with self.lock:   # only passages that still exist (a document may be deleted meanwhile)
+                q = ",".join("?" * len(group))
+                alive = {r[0] for r in self.db.execute(f"SELECT id FROM chunks WHERE id IN ({q})", [r["id"] for r in group])}
+                for doc in {r["doc"] for r in group}:
+                    store.link("passage", [(r["id"], k) for k, r in zip(ids, group) if r["doc"] == doc and r["id"] in alive],
+                               doc_id=doc)
                 self.version += 1
-                jobs.tick()
             jobs.tick()
             done[0] += len(group)
             self._say(f"vectors {done[0]}/{len(rows)}")
@@ -962,7 +1030,9 @@ class Provider(DocGraph):
     def _embed_concepts(self) -> int:
         """Embeds concept names without a vector (batched), then records as aliases the concepts that mean the same
         (synonyms, translations) at BRAIN_CONCEPT_SIM. Returns how many (-1 when the API failed: tried again later)."""
-        rows = self._q("SELECT id, name, key FROM concepts WHERE vec IS NULL")
+        store = vectorstore.store()
+        have = store.items("concept")
+        rows = [r for r in self._q("SELECT id, name FROM concepts") if str(r["id"]) not in have]
         if not rows:
             return 0
         batch = max(1, cfg.get("BRAIN_EMBED_BATCH"))
@@ -970,14 +1040,14 @@ class Provider(DocGraph):
         for i in range(0, len(rows), batch):
             group = rows[i:i + batch]
             try:
-                vecs = llm.embed([r["name"] for r in group])
+                ids = llm.embed_ids([r["name"] for r in group])
             except llm.LLMError as exc:
                 self._say(f"concept vectors postponed: {exc}")
                 return -1
-            q = _quantise(np.asarray(vecs, dtype=np.float32))
             with self.lock:
-                self.db.executemany("UPDATE concepts SET vec = ? WHERE id = ?", [(v.tobytes(), r["id"]) for v, r in zip(q, group)])
-                self.db.commit()
+                q = ",".join("?" * len(group))
+                alive = {r[0] for r in self.db.execute(f"SELECT id FROM concepts WHERE id IN ({q})", [r["id"] for r in group])}
+                store.link("concept", [(r["id"], k) for k, r in zip(ids, group) if r["id"] in alive])
             new += [r["id"] for r in group]
             self._say(f"concept vectors {min(i + batch, len(rows))}/{len(rows)}")
         self._alias(new)
@@ -985,19 +1055,22 @@ class Provider(DocGraph):
 
     def _alias(self, new: list[int]) -> None:
         """Aliases between the new concepts and all others: similar meaning, and neither name contains the other."""
-        ids, mat, keys = self._concept_matrix()
-        if not len(ids) or not new:
+        items, q8, step = vectorstore.store().matrix("concept")
+        if not items or not new:
             return
-        pos = {int(c): i for i, c in enumerate(ids)}
+        ids = [int(c) for c in items]
+        keys = {r[0]: r[1] for r in self._q("SELECT id, key FROM concepts")}
+        pos = {c: i for i, c in enumerate(ids)}
         rows = [pos[c] for c in new if c in pos]
-        sims = (mat[rows].astype(np.float32) @ mat.astype(np.float32).T) / (127.0 * 127.0)
+        mat = q8.astype(np.float32) * step[:, None]
+        sims = mat[rows] @ mat.T
         th = cfg.get("BRAIN_CONCEPT_SIM")
         pairs = []
         for r, row in zip(rows, sims):
             for j in np.nonzero(row >= th)[0][:20]:
-                a, b = int(ids[r]), int(ids[j])
-                ka, kb = keys[r], keys[j]
-                if a != b and ka not in kb and kb not in ka:
+                a, b = ids[r], ids[j]
+                ka, kb = keys.get(a, ""), keys.get(b, "")
+                if a != b and ka and kb and ka not in kb and kb not in ka:
                     pairs += [(a, b, float(row[j])), (b, a, float(row[j]))]
         if pairs:
             with self.lock:
@@ -1005,20 +1078,13 @@ class Provider(DocGraph):
                 self.db.commit()
                 self.version += 1
 
-    def _concept_matrix(self) -> tuple[np.ndarray, np.ndarray, list[str]]:
-        rows = self._q("SELECT id, key, vec FROM concepts WHERE vec IS NOT NULL")
-        if not rows:
-            return np.zeros(0, np.int64), np.zeros((0, 1), np.int8), []
-        return (np.asarray([r[0] for r in rows], dtype=np.int64),
-                np.stack([np.frombuffer(r[2], dtype=np.int8) for r in rows]), [r[1] for r in rows])
-
     def concept_vectors(self, names: list[str]) -> dict[str, np.ndarray]:
         """Stored vectors of concepts by name (unit length), for linking concepts to code."""
         if not names:
             return {}
         q = ",".join("?" * len(names))
-        return {r["name"]: np.frombuffer(r["vec"], dtype=np.int8).astype(np.float32) / 127.0
-                for r in self._q(f"SELECT name, vec FROM concepts WHERE name IN ({q}) AND vec IS NOT NULL", tuple(names))}
+        ids = {str(r["id"]): r["name"] for r in self._q(f"SELECT id, name FROM concepts WHERE name IN ({q})", tuple(names))}
+        return {ids[c]: v for c, v in vectorstore.store().vectors("concept", list(ids)).items()}
 
     def _describe_pictures(self) -> int:
         """Gives every picture a text, oldest first; returns how many changed (-1 when the vision call failed).
@@ -1027,7 +1093,7 @@ class Provider(DocGraph):
         vision = bool(cfg.get("BRAIN_VLM_MODEL") and cfg.get("BRAIN_LLM_BASE_URL"))
         ocr_ok = _ocr.available()
         kinds = "('picture', 'ocr')" if vision else "('picture')"
-        rows = self._q(f"""SELECT c.id, c.doc, c.asset, c.path, c.text, c.kind, d.name FROM chunks c JOIN docs d
+        rows = self._q(f"""SELECT c.id, c.doc, c.asset, c.path, c.text, c.kind, d.name, d.turkish FROM chunks c JOIN docs d
                            ON d.id = c.doc WHERE c.kind IN {kinds} AND c.asset IS NOT NULL
                            ORDER BY c.kind = 'ocr', c.id""")
         done, failed = 0, False
@@ -1074,7 +1140,7 @@ class Provider(DocGraph):
 
     def _seen(self, sha: str, text: str, by: str) -> None:
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO seen VALUES (?,?,?,?)", (sha, text, by, time.time()))
+            self.db.execute("INSERT OR REPLACE INTO seen VALUES (?,?,?,?)", (sha, z(text), by, time.time()))
             self.db.commit()
 
     def _picture_text(self, r, text: str, kind: str) -> int:
@@ -1083,10 +1149,10 @@ class Provider(DocGraph):
         caption = r["text"].split(OCR_LABEL, 1)[0].strip()
         body = f"{caption}\n{text}".strip()
         with self.lock:
-            self.db.execute("UPDATE chunks SET text = ?, kind = ?, vec = NULL WHERE id = ?", (body, kind, r["id"]))
-            full = f"{r['name']} {r['path']} {body}"
-            self.db.execute("UPDATE fts SET body = ?, stem = ? WHERE rowid = ?",
-                            (fold(full), stemmed(full, _turkish(body)), r["id"]))
+            self._fts_delete(self.db, [r["id"]])
+            self.db.execute("UPDATE chunks SET text = ?, kind = ? WHERE id = ?", (z(body), kind, r["id"]))
+            vectorstore.store().delete("passage", [r["id"]])
+            self.db.execute("INSERT INTO fts(rowid, body, stem) VALUES (?, ?, ?)", (r["id"], *fts_row(r["name"], r["path"], body, r["turkish"])))
             if r["kind"] == "picture":
                 self.db.execute("UPDATE docs SET described = described + 1 WHERE id = ?", (r["doc"],))
             self.db.execute("DELETE FROM rules WHERE chunk = ?", (r["id"],))
@@ -1098,7 +1164,7 @@ class Provider(DocGraph):
                     self.db.execute("INSERT OR IGNORE INTO mentions SELECT id, ? FROM concepts WHERE key = ?", (r["id"], key))
                 for rule in rules_in("figure", body):
                     self.db.execute("INSERT INTO rules(chunk, kind, modality, text, limits) VALUES (?,?,?,?,?)",
-                                    (r["id"], rule["kind"], rule["modality"], rule["text"], "; ".join(rule["limits"])))
+                                    (r["id"], rule["kind"], rule["modality"], z(rule["text"]), "; ".join(rule["limits"])))
             self.db.commit()
             self.version += 1
         jobs.tick()
@@ -1110,7 +1176,7 @@ class Provider(DocGraph):
             rows = self._q("SELECT name FROM docs WHERE id = ?", (doc,))
             with self.lock:
                 ids = [r[0] for r in self.db.execute("SELECT id FROM chunks WHERE doc = ?", (doc,))]
-                self.db.executemany("DELETE FROM fts WHERE rowid = ?", [(i,) for i in ids])
+                self._fts_delete(self.db, ids)
                 self.db.executemany("DELETE FROM mentions WHERE chunk = ?", [(i,) for i in ids])
                 self.db.executemany("DELETE FROM rules WHERE chunk = ?", [(i,) for i in ids])
                 self.db.execute("DELETE FROM chunks WHERE doc = ?", (doc,))
@@ -1119,7 +1185,10 @@ class Provider(DocGraph):
                     self.db.execute(f"DELETE FROM {table} WHERE doc = ?", (doc,))
                 self.db.execute("DELETE FROM links WHERE doc = ? OR target = ?", (doc, doc))
                 self.db.execute("DELETE FROM docs WHERE id = ?", (doc,))
+                gone = [r[0] for r in self.db.execute("SELECT id FROM concepts WHERE id NOT IN (SELECT concept FROM mentions)")]
                 self.db.execute("DELETE FROM concepts WHERE id NOT IN (SELECT concept FROM mentions)")
+                vectorstore.store().delete("passage", doc_id=doc)
+                vectorstore.store().delete("concept", gone)
                 self.db.execute("DELETE FROM aliases WHERE a NOT IN (SELECT id FROM concepts) OR b NOT IN (SELECT id FROM concepts)")
                 self.db.commit()
                 self.version += 1
@@ -1130,8 +1199,7 @@ class Provider(DocGraph):
             if (self.assets / doc).exists():
                 (self.assets / doc).rmdir()
             if rows and not keep_files:
-                for f in (cfg.path("originals") / rows[0]["name"], cfg.path("converted") / f"{rows[0]['name']}.md"):
-                    f.unlink(missing_ok=True)
+                (cfg.path("originals") / rows[0]["name"]).unlink(missing_ok=True)
             if rows:
                 removed.append(rows[0]["name"])
         return {"deleted": removed}
@@ -1142,11 +1210,12 @@ class Provider(DocGraph):
         for n, f in enumerate(files):
             log(f"re-indexing {f.name}", n / max(1, len(files)))
             self.upload(f.name, f.read_bytes())
+        storage.vacuum()
         return {"documents": len(files)}
 
     # ---------------------------------------------------------------- reading
     def documents(self) -> list[dict]:
-        vec = {r[0]: r[1] for r in self._q("SELECT doc, count(vec) FROM chunks GROUP BY doc")}
+        vec = Counter(vectorstore.store().items("passage").values())
         rules = {r[0]: r[1] for r in self._q("SELECT c.doc, count(*) FROM rules x JOIN chunks c ON c.id = x.chunk GROUP BY c.doc")}
         cards = self.cards()
         return [{"id": r["id"], "name": r["name"], "status": r["status"], "chunks": r["chunks"], "error": r["error"],
@@ -1159,10 +1228,16 @@ class Provider(DocGraph):
         return dict(self.activity)
 
     def markdown(self, name: str) -> str:
-        f = cfg.path("converted") / f"{Path(name).name}.md"
-        if not f.exists():
-            raise KeyError(f"no converted Markdown for {name}")
-        return f.read_text(encoding="utf-8")
+        md = self._converted(name)
+        if md is None:
+            raise KeyError(f"no original file for {name}")
+        return md
+
+    @staticmethod
+    def _converted(name: str) -> str | None:
+        """The Markdown of an uploaded document, converted again from data/originals/ (it is not stored)."""
+        f = cfg.path("originals") / Path(name).name
+        return convert.convert(f.name, f.read_bytes()).text if f.is_file() else None
 
     def _mentions(self) -> tuple[dict, dict, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """The passage-concept graph as arrays (cached until the index changes)."""
@@ -1205,14 +1280,6 @@ class Provider(DocGraph):
         top = [i for i in np.argsort(-h)[:60] if h[i] > 0]
         return [int(ids[i]) for i in top]
 
-    def _vectors(self) -> tuple[np.ndarray, np.ndarray]:
-        if self._matrix is None or self._matrix[0] != self.version:
-            rows = self._q("SELECT id, vec FROM chunks WHERE vec IS NOT NULL")
-            ids = np.asarray([r[0] for r in rows], dtype=np.int64)
-            mat = np.stack([np.frombuffer(r[1], dtype=np.int8) for r in rows]) if rows else np.zeros((0, 1), np.int8)
-            self._matrix = (self.version, ids, mat)
-        return self._matrix[1], self._matrix[2]
-
     # ---------------------------------------------------------------- search (no chat call)
     def search(self, query: str, keywords: list[str], chunks: int, top_k: int, concepts: list[str] | None = None) -> dict:
         terms = [fold(t) for t in (keywords or query.split()) if t.strip()][:24]
@@ -1225,26 +1292,20 @@ class Provider(DocGraph):
             lists.append(([r[0] for r in self._q("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT 60",
                                                  (match,))], 1.0, "keywords"))
         sims: dict[int, float] = {}
-        ids, mat = self._vectors()
-        if len(ids):
+        store = vectorstore.store()
+        if store.matrix("passage")[0]:
             try:
                 from .. import search as _search   # the question's one embedding, shared and budgeted
-                v = _search.query_vector(query)
-                qv = np.asarray(v, dtype=np.float32) / max(float(np.linalg.norm(v)), 1e-9) if v else None
-                if qv is not None and qv.shape[0] == mat.shape[1]:
-                    scores = (mat.astype(np.float32) @ qv) / 127.0
-                    top = np.argsort(-scores)[:60]
-                    sims = {int(ids[i]): round(float(scores[i]), 4) for i in top}
+                qv = _search.query_vector(query)
+                sims = {int(i): round(s, 4) for i, s in store.search(qv, 60, "passage")} if qv else {}
+                if sims:
                     lists.append((list(sims), 1.0, "vectors"))
             except Exception:
                 pass   # keyword and concept search still work without the embedding API
         keys = {k for t in terms + phrases for k in (t, concept_key(t, True), concept_key(t, False))}
         hit = [r["id"] for r in self._q(f"SELECT id FROM concepts WHERE key IN ({','.join('?' * len(keys))})", tuple(keys))] if keys else []
-        if qv is not None:   # concepts the question means, in other words or the other language
-            cids, cmat, _ = self._concept_matrix()
-            if len(cids) and cmat.shape[1] == qv.shape[0]:
-                cs = (cmat.astype(np.float32) @ qv) / 127.0
-                hit += [int(cids[i]) for i in np.argsort(-cs)[:5] if cs[i] >= cfg.get("BRAIN_CONCEPT_SIM")]
+        if qv:   # concepts the question means, in other words or the other language
+            hit += [int(c) for c, sim in store.search(qv, 5, "concept") if sim >= cfg.get("BRAIN_CONCEPT_SIM")]
         if hit:   # and the concepts that mean the same (aliases)
             hit += [r[0] for r in self._q(f"SELECT b FROM aliases WHERE a IN ({','.join('?' * len(hit))})", tuple(hit))]
             hit = list(dict.fromkeys(hit))

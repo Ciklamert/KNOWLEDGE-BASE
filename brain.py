@@ -1,7 +1,7 @@
 """AI-BRAIN - one command for everything (run through brain.cmd on Windows, ./brain.sh on Linux).
 
   brain serve                       start UI + REST API + MCP + webhooks; starts both graph engines and agents
-  brain doctor                      check Python, settings, corporate API, engines, repositories
+  brain doctor                      check Python, settings, corporate API, engines, repositories, data size
   brain sync [REPO]                 update + re-index one repository (or all) on the running server
   brain search "text" [--scope all|code|semantic|docs] [--set S]   search (no LLM)
   brain ask "question" [--set S]    ask the AI-BRAIN ask agent (grounded answer with sources)
@@ -259,13 +259,24 @@ def cmd_doctor(_):
             row(f"python package {mod}", True)
         except ImportError:
             row(f"python package {mod}", False, "re-run setup")
-    from brain import ocr, vcache
+    from brain import ocr, storage
     row("OCR fallback (optional)", ocr.available() or None,
         "RapidOCR installed" if ocr.available() else
         ("BRAIN_OCR=off" if cfg.get("BRAIN_OCR") == "off" else "not installed: ship wheels/ocr and re-run setup"))
-    if cfg.get("BRAIN_VECTOR_CACHE"):
-        st = vcache.stats()
-        row("embedding cache", True, f"{st['vectors']} vectors, {st['mb']} MB in data/vectors.db")
+    try:
+        rep, h = storage.report(), storage.human
+        v = rep["vectors"]
+        row("vector store", True, f"{v['backend']}: {v['vectors']} vectors, {h(v['bytes'])}, {v['unreferenced']} unused; "
+            + ", ".join(f"{n} {k}" for k, n in v["refs"].items()) + " references")
+        row("data folder", True, f"{h(rep['total'])} in {rep['data_dir']}")
+        for name, size in rep["folders"].items():
+            print(f"      {name:<28} {h(size):>10}")
+        for r in rep["repos"]:
+            print(f"      repo {r['name']:<23} clone {h(r['checkout']):>10}   code graph {h(r['code_graph']):>10}")
+            for o in r["overlays"]:
+                print(f"        branch {o['branch']:<19} worktree {h(o['worktree']):>8}   code graph {h(o['code_graph']):>10}")
+    except Exception as exc:
+        row("data folder", None, f"size report failed: {exc}")
     row("git", bool(_git(ROOT, "--version") or subprocess.run(["git", "--version"], capture_output=True).returncode == 0))
     try:
         repos = cfg.load_repos()

@@ -14,10 +14,11 @@
 | Grup | Örnek ayarlar |
 |---|---|
 | Server | `BRAIN_HOST`, `BRAIN_PORT`, `BRAIN_UI_PASSWORD`, `BRAIN_API_TOKEN`, `BRAIN_TLS_CERT`, `BRAIN_DATA_DIR` |
-| Corporate API | `BRAIN_LLM_BASE_URL`, `BRAIN_LLM_MODEL`, `BRAIN_EMBEDDING_MODEL`, `BRAIN_VLM_MODEL`, `BRAIN_VLM_TIMEOUT`, `BRAIN_VLM_MAX_PER_HOUR`, `BRAIN_EMBED_BATCH`, `BRAIN_VECTOR_CACHE`, `BRAIN_VECTOR_CACHE_DAYS` |
+| Corporate API | `BRAIN_LLM_BASE_URL`, `BRAIN_LLM_MODEL`, `BRAIN_EMBEDDING_MODEL`, `BRAIN_VLM_MODEL`, `BRAIN_VLM_TIMEOUT`, `BRAIN_VLM_MAX_PER_HOUR`, `BRAIN_EMBED_BATCH`, `BRAIN_VECTOR_BACKEND`, `BRAIN_VECTOR_CACHE_DAYS` |
 | Relevance / Search | `BRAIN_RERANK`, `BRAIN_DOC_BRIDGE`, `BRAIN_GRAPH_EXPAND`, `BRAIN_QUERY_EXPANSION`, `BRAIN_EMBED_BUDGET`, `BRAIN_SEARCH_DETAIL` |
 | Ajanlar | `BRAIN_ASK_*`, `BRAIN_ENHANCE_*`, `BRAIN_GUIDE_*`, `BRAIN_SRS_*`, `BRAIN_AGENT_TOOL_CALLING` |
 | Code graph | `CBM_INDEX_MODE`, `BRAIN_CODE_VECTORS`, `BRAIN_CODE_VECTORS_MAX` |
+| Git servers | `BRAIN_GIT_BLOBLESS`, `BRAIN_GITLAB_URL`, `BRAIN_TFS_URL`, `BRAIN_GIT_TIMEOUT` |
 | Updates & webhooks | `BRAIN_DEFAULT_BRANCH`, `BRAIN_OTHER_MAIN_BRANCHES`, `BRAIN_BRANCH_TTL_DAYS`, `BRAIN_BRANCH_UPDATE_ON_PUSH`, `BRAIN_SYNC_INTERVAL_MINUTES`, `BRAIN_WEBHOOK_EVENTS` |
 | Document graph | `BRAIN_DOC_CHUNK_CHARS`, `BRAIN_CONCEPT_SIM`, `BRAIN_PICTURE_MIN_PX`, `BRAIN_OCR`, `BRAIN_OCR_MIN_SCORE` |
 
@@ -41,7 +42,9 @@ Eklemeyin: yerel LLM veya embedding modeli, kuyruk sunucusu, her sonucu API ile 
 
 ## 7.3 İzleme
 - `GET /healthz` (kimlik istemez): ayakta mı. `GET /api/status`: hazır mı, motorlar, API kontrolü, işler.
-- Arayüz: **Overview** (motorlar, API, ajanlar, işler) ve **Logs**.
+- Arayüz: **Overview** (motorlar, API, ajanlar, depolama, işler) ve **Logs**.
+- Disk: `brain doctor`, *Storage* kartı ve `GET /api/storage` klasör, repo ve dal katmanı başına bayt ile vektör
+  sayısını gösterir. Kullanılmayan vektörler ve SQLite dosyalarındaki boş yer günde bir kez kendiliğinden temizlenir.
 - Günlükler: `data/logs/server.log`, `data/logs/codebase-memory.log`.
 
 ## 7.4 Model değiştirmek

@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 import httpx
+import numpy as np
 
 from . import settings as cfg
 
@@ -72,25 +73,44 @@ def chat(messages: list[dict], model: str, timeout: float | None = None, max_tok
 
 
 def embed(texts: list[str], timeout: float | None = None, cache: bool = True) -> list[list[float]]:
-    """Vectors of these texts. Texts embedded before with the same model come from the persistent cache (vcache);
-    only the others are sent to the API."""
-    from . import vcache
-    model = cfg.get("BRAIN_EMBEDDING_MODEL")
-    use = cache and vcache.enabled()
-    found = vcache.get(model, texts) if use else {}
-    todo = [i for i in range(len(texts)) if i not in found]
+    """Vectors of these texts. Texts embedded before with the same model come from the vector store; only the
+    others are sent to the API (and stored)."""
+    if not cache:
+        return _embed_api(texts, timeout)
+    from . import vectorstore
+    model, store = cfg.get("BRAIN_EMBEDDING_MODEL"), vectorstore.store()
+    ids = [vectorstore.key(model, t) for t in texts]
+    found = store.get(ids)
+    todo = [i for i, k in enumerate(ids) if k not in found]
     if todo:
-        base = (cfg.get("BRAIN_EMBEDDING_BASE_URL") or cfg.get("BRAIN_LLM_BASE_URL")).rstrip("/")
-        key = cfg.get("BRAIN_EMBEDDING_API_KEY") or cfg.get("BRAIN_LLM_API_KEY")
-        data = _post(f"{base}/embeddings", key, {"model": model, "input": [texts[i] for i in todo]},
-                     timeout or cfg.get("BRAIN_LLM_TIMEOUT"))
-        rows = [r["embedding"] for r in sorted(data.get("data", []), key=lambda d: d.get("index", 0))]
-        if len(rows) != len(todo):
-            raise LLMError(f"embeddings: asked for {len(todo)} vectors, got {len(rows)}")
-        if use:
-            vcache.put(model, [texts[i] for i in todo], rows)
-        found.update(zip(todo, rows))
-    return [found[i] for i in range(len(texts))]
+        rows = _embed_api([texts[i] for i in todo], timeout)
+        store.put({ids[i]: v for i, v in zip(todo, rows)})
+        found.update({ids[i]: np.asarray(v, dtype=np.float32) for i, v in zip(todo, rows)})
+    return [list(map(float, found[k])) for k in ids]
+
+
+def embed_ids(texts: list[str], timeout: float | None = None) -> list[bytes]:
+    """The vector-store ids of these texts, embedding (and storing) only those not stored yet: what indexes keep."""
+    from . import vectorstore
+    model, store = cfg.get("BRAIN_EMBEDDING_MODEL"), vectorstore.store()
+    ids = [vectorstore.key(model, t) for t in texts]
+    have = store.has(ids)
+    todo = list({k: i for i, k in enumerate(ids) if k not in have}.values())
+    if todo:
+        rows = _embed_api([texts[i] for i in todo], timeout)
+        store.put({ids[i]: v for i, v in zip(todo, rows)})
+    return ids
+
+
+def _embed_api(texts: list[str], timeout: float | None) -> list[list[float]]:
+    base = (cfg.get("BRAIN_EMBEDDING_BASE_URL") or cfg.get("BRAIN_LLM_BASE_URL")).rstrip("/")
+    key = cfg.get("BRAIN_EMBEDDING_API_KEY") or cfg.get("BRAIN_LLM_API_KEY")
+    data = _post(f"{base}/embeddings", key, {"model": cfg.get("BRAIN_EMBEDDING_MODEL"), "input": texts},
+                 timeout or cfg.get("BRAIN_LLM_TIMEOUT"))
+    rows = [r["embedding"] for r in sorted(data.get("data", []), key=lambda d: d.get("index", 0))]
+    if len(rows) != len(texts):
+        raise LLMError(f"embeddings: asked for {len(texts)} vectors, got {len(rows)}")
+    return rows
 
 
 _models: dict = {"t": 0.0, "list": []}

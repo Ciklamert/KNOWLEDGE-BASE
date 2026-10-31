@@ -12,10 +12,11 @@ things spent it without need:
 - **Branch overlays lived for ever**: removal was manual, and webhooks ignored other branches.
 
 ## Decision
-1. **One vector cache for every embedding.** `llm.embed` asks `data/vectors.db` (SQLite) first: key = SHA-1 of the
-   model name and the text, value = the unit vector as int8 (the precision every index here stores), plus the day
-   of last use. Passages, concept names, code symbols and questions all benefit without their own code. Entries not
-   used for `BRAIN_VECTOR_CACHE_DAYS` (180) are removed daily. `BRAIN_VECTOR_CACHE=false` turns it off.
+1. **One vector store for every embedding.** `llm.embed` asks the vector store (`data/vectors.db`) first: id =
+   SHA-256 of the model name and the text, value = the unit vector as int8, plus the day of last use. Passages,
+   concept names, code symbols and questions all benefit without their own code, and the indexes keep only
+   references to it ([ADR-032](ADR-032-storage.md)). A vector no index uses is deleted `BRAIN_VECTOR_CACHE_DAYS`
+   (180) after its last use.
 2. **Branch overlays reuse the main branch by content, not by copying.** The overlay's graph is still built from the
    full worktree on the CPU (correct calls between changed and unchanged files); its vectors come from the cache,
    so only symbols changed on the branch reach the API. Because the cache is keyed by text, it works whichever

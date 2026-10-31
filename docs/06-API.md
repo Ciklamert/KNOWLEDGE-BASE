@@ -39,6 +39,7 @@ Errors are JSON `{"detail": "..."}`:
 | Method and path | Body / query | Returns |
 |---|---|---|
 | `GET /api/status` | | `ready`; `engines.code` and `engines.docs` (`state`, `detail`, log tail on error); `llm` (probe result and real embedding size); `pipeline` (document engine activity: `busy`, `message`); `models` (`default`, `ask`, `enhance`, `srs`, `guide`, `embedding`, `vision`); `running` jobs; `uptime` |
+| `GET /api/storage` | | `data_dir`, `total` and `folders` (bytes per entry of the data folder); `repos` (per repository: `checkout`, `code_graph`, and `overlays` with `branch`, `worktree`, `code_graph`); `vectors` (`backend`, `vectors`, `bytes`, `unreferenced`, `refs` per kind) |
 | `GET /api/jobs` | `kind` (`startup`, `sync`, `upload`, `ask`, `enhance`, `guide`, `srs`, `branch`, `restart`), `limit` (50) | recent jobs, newest first |
 | `GET /api/jobs/{job_id}` | | one job with `state` (running, done, error), `step`, `progress`, `steps` (last 100), `result`, `error`, `seconds` |
 | `GET /api/logs/{name}` | `name` = `server` or `code`; `lines` (200, at most 2000) | the last log lines |

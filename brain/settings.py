@@ -74,11 +74,13 @@ SCHEMA: list[Setting] = [
     S("BRAIN_LLM_TIMEOUT", "120", "Corporate API", "Default seconds for one chat/embedding HTTP call.", "float"),
     S("BRAIN_EMBED_BATCH", "64", "Corporate API", "Texts per embedding request (document passages, code symbols).", "int"),
     S("BRAIN_EMBED_PARALLEL", "4", "Corporate API", "Parallel embedding requests while indexing.", "int"),
-    S("BRAIN_VECTOR_CACHE", "true", "Corporate API",
-      "Keep every embedding in data/vectors.db, keyed by model and text, so a text already embedded (re-index, "
-      "re-upload, new version, branch overlay) never costs another API call.", "bool"),
+    S("BRAIN_VECTOR_BACKEND", "sqlite", "Corporate API",
+      "Vector store holding every embedding once (by model and text), so a text already embedded (re-index, "
+      "re-upload, new version, branch overlay) never costs another API call or more space: sqlite (data/vectors.db) "
+      "or package.module:Class for another store.", restart="server"),
     S("BRAIN_VECTOR_CACHE_DAYS", "180", "Corporate API",
-      "Remove cached embeddings not used for N days (0 = keep forever). About 1 KB per text at 1024 dimensions.", "int"),
+      "Delete a stored embedding that no index uses any more (a deleted document, an old symbol, a question) N days "
+      "after its last use (0 = keep). About 1 KB per text at 1024 dimensions.", "int"),
     # ---- prompt analysis (first step of search, ask and enhance) -----------------------------------------
     S("BRAIN_QUERY_MAX_TERMS", "12", "Relevance", "How many key terms are extracted from a prompt (most important first).", "int"),
     S("BRAIN_STOPWORDS_EXTRA", "", "Relevance",
@@ -166,6 +168,10 @@ SCHEMA: list[Setting] = [
     S("BRAIN_BRANCH_UPDATE_ON_PUSH", "true", "Updates & webhooks",
       "A push to a branch that has an overlay re-indexes that overlay (needs push events on all branches in the webhook).", "bool"),
     S("BRAIN_GIT_TIMEOUT", "900", "Git servers", "Seconds for one git clone/fetch.", "float"),
+    S("BRAIN_GIT_BLOBLESS", "true", "Git servers",
+      "Clone server-managed repositories without old file versions (git partial clone, --filter=blob:none): every "
+      "commit is there, file contents only for what is checked out. A server that refuses it gets a full clone. "
+      "Applies to new clones.", "bool"),
     S("BRAIN_GITLAB_URL", "", "Git servers",
       "Corporate GitLab base URL, e.g. https://gitlab.corp.local. Repositories can then be written as gitlab:group/project."),
     S("BRAIN_GITLAB_USER", "", "Git servers", "User for HTTPS clone/fetch from BRAIN_GITLAB_URL (any name works with a token)."),

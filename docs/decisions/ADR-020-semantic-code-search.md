@@ -18,9 +18,9 @@ compared ([18-ENGINE-COMPARISON.md](../18-ENGINE-COMPARISON.md)):
 1. **Keep codebase-memory-mcp**: graphify has no vector search, fewer languages and no stronger graph.
 2. **Add a multilingual code vector index** (`brain/codevec.py`, `BRAIN_CODE_VECTORS=both`, the default): after each
    sync every function, method, class and route (label, name, path, signature, docstring, first 25 lines) is embedded
-   with the corporate multilingual embedding model, only for new and changed symbols, and stored as int8 vectors in
-   `data/codevec/<repo>.npz`. Search is a NumPy dot product. A different embedding model or dimension rebuilds the
-   index.
+   with the corporate multilingual embedding model, only for new and changed symbols; the vectors live once in the
+   vector store and the index is its references per repository and branch ([ADR-032](ADR-032-storage.md)). Search
+   is a NumPy dot product. A different embedding model gives other vector ids, so its symbols are embedded again.
 3. Search fuses BM25, the engine's local code vectors and the multilingual vectors by reciprocal rank, then
    re-ranks (ADR-017). A **Semantic code** scope (UI, API `scope=semantic`, agent tool `semantic`) searches code by
    meaning only.

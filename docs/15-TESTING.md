@@ -18,7 +18,14 @@ The script exits with the number of failures. It checks:
   rejected, the own webhook rejecting a wrong GitLab secret and accepting a TFS secret;
 - branch overlays: a GitLab and a TFS branch deletion remove the overlay, reconcile removes overlays whose branch is
   gone from `git ls-remote`, an overlay unused for `BRAIN_BRANCH_TTL_DAYS` expires;
-- the vector cache: only texts not embedded before reach the API, separately per embedding model;
+- the vector store: only texts not embedded before reach the API, separately per embedding model;
+- storage (`tests/test_storage.py`, also runnable alone): every vector stored once across documents, concepts, code
+  and a branch overlay (the overlay embeds only its changed symbol and adds references), a re-uploaded document costs
+  no API call, unused vectors are kept `BRAIN_VECTOR_CACHE_DAYS`; long texts stored compressed, the keyword index
+  without a text copy ranks exactly like one with it (BM25, also after deletes), the Markdown preview converted
+  again from the original; int8 vectors against float32 (cosine error, top-10 overlap, concept-to-concept
+  similarity); a data folder of the earlier format migrated without API calls; a database shrinking after deletes;
+  a blobless clone with every commit, and a full clone when partial clone is refused;
 - pictures: a tiny picture is skipped, OCR reads a picture when the vision call fails, the vision description
   replaces the OCR text later, the same picture in another document costs no call, the hourly vision budget;
 - document conversion: Word, HTML, CSV and code to Markdown, tables as Markdown tables; binary files rejected; a Word file without an

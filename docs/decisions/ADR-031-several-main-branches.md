@@ -16,8 +16,8 @@ check measured a feature branch against `main`, although it was cut from `develo
 - A feature branch is compared with **the main it derives from**: the main for which
   `git rev-list --count origin/<main>..origin/<branch>` is smallest. The overlay stores it as `base`; drift checks,
   `brain drift` and the UI use it; `base` (REST) or `--main` (CLI) overrides it.
-- Vectors cost nothing extra: the vector cache ([ADR-030](ADR-030-api-economy-branches-pictures.md)) shares every
-  unchanged symbol between all main branches.
+- Vectors cost nothing extra: the vector store ([ADR-032](ADR-032-storage.md)) shares every unchanged symbol
+  between all main branches; each overlay adds only references.
 
 ## Alternatives
 - **One repository entry per main branch** (`billing-develop`): works today, but duplicates the clone, the webhook

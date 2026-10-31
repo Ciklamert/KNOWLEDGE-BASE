@@ -17,7 +17,8 @@ dosyalardadır.
 | Ayarlar | `brain/settings.py` | Bütün ayarların tek şeması; `.env` dosyasını okur/yazar; arayüzdeki Settings sayfası buradan üretilir |
 | Arka plan işleri | `brain/jobs.py` | Uzun işler (indeksleme, yükleme, ajanlar) ilerleme yüzdesi ve hatasıyla arka planda çalışır |
 | Kurumsal API istemcisi | `brain/llm.py` | Kurumsal API ile konuşan **tek** kod: sohbet, embedding, model listesi |
-| Vektör önbelleği | `brain/vcache.py` | Her embedding'i model + metin başına bir kez saklar; aynı metin ikinci kez API'ye gitmez |
+| Vektör deposu | `brain/vectorstore.py` | Her embedding'i model + metin başına **bir kez** saklar; aynı metin ikinci kez API'ye gitmez, ikinci kez yer kaplamaz. İndeksler yalnızca ona referans tutar |
+| Depolama | `brain/storage.py` | AI-BRAIN'in kendi SQLite dosyaları (silinen yerin diske geri verilmesi, sıkıştırılmış metin) ve boyut raporu |
 | Kod grafiği motoru | `brain/providers/codebase_memory.py` | Hazır `codebase-memory-mcp` programını yönetir (yerel, CPU, internet yok) |
 | Çok dilli kod vektörleri | `brain/codevec.py` | Kod sembollerini kurumsal embedding modeliyle vektöre çevirir; Türkçe soru İngilizce kodu bulur |
 | Doküman motoru | `brain/providers/docgraph.py` | Dokümanların pasajları, anahtar kelime indeksi, vektörleri, kavramları, kuralları |
@@ -57,7 +58,8 @@ Güncelleme sürerken aynı repo için yeni bir istek gelirse kaybolmaz: güncel
 
 ## 2.5 Bir doküman yüklemesi nasıl akar?
 1. Orijinal dosya `data/originals/` içine saklanır.
-2. Dosya Markdown'a ve resimlerine çevrilir (`data/converted/<dosya>.md`).
+2. Dosya Markdown'a ve resimlerine çevrilir (Markdown saklanmaz; önizleme gerektiğinde orijinalden yeniden
+   çevrilir).
 3. Başlıklar ve sayfalar boyunca **pasajlara** bölünür (metin, tablo, resim).
 4. Anahtar kelime indeksi, kavramlar, kurallar, madde ağacı ve dokümanlar arası bağlar çıkarılır. **Doküman bu
    noktada hiçbir model çağrısı olmadan aranabilir.**
@@ -73,21 +75,33 @@ Her görünür değişiklik (iş adımı, doküman, repo, ayar, webhook) tek bir
 
 | Yol | İçerik | Silinebilir mi? |
 |---|---|---|
-| `cbm/<proje>.db` | Kod grafiği ve yerel kod vektörleri (repo veya dal katmanı başına) | Evet: sonraki güncellemede yeniden oluşur |
-| `codevec/<proje>.npz` | Çok dilli kod vektörleri | Evet: yeniden oluşur (önbellek sayesinde API maliyeti düşük) |
-| `vectors.db` | Embedding önbelleği (model + metin → vektör) | Evet: sonraki embedding'ler yeniden API'ye gider |
-| `repos/<ad>/` | Sunucunun yönettiği klonlar | Evet: yeniden klonlanır |
-| `worktrees/<repo>--<dal>/` | Dal katmanlarının çalışma kopyaları | Önce arayüzden katmanı kaldırın |
-| `docs/docs.db` | Doküman motoru (pasajlar, indeks, vektörler, kavramlar, resim açıklama önbelleği) | `originals/` duruyorsa evet: **Re-index all** yeniden kurar |
+| `cbm/<proje>.db` | Kod grafiği ve yerel kod vektörleri (repo veya dal katmanı başına; kod motorunun kendi dosyaları) | Evet: sonraki güncellemede yeniden oluşur |
+| `vectors.db` | Vektör deposu: her embedding bir kez (model + metin → int8 vektör) ve her indeksin referansları (pasajlar, kavramlar, her repo ve dal katmanının kodu) | Evet, ama bütün vektörler API'den yeniden alınır |
+| `repos/<ad>/` | Sunucunun yönettiği klonlar (blobless: bütün commit'ler var, dosya içerikleri yalnızca çalışma kopyası için) | Evet: yeniden klonlanır |
+| `worktrees/<repo>--<dal>/` | Dal katmanlarının çalışma kopyaları (klonun git nesnelerini paylaşır) | Önce arayüzden katmanı kaldırın |
+| `docs/docs.db` | Doküman motoru (pasajlar — 200 bayttan uzun metinler sıkıştırılmış —, metin kopyası tutmayan anahtar kelime indeksi, kavramlar, resim açıklama önbelleği, vektör referansları) | `originals/` duruyorsa evet: **Re-index all** yeniden kurar |
 | `docs/assets/` | Dokümanların resimleri | `docs.db` ile birlikte |
-| `originals/` | Yüklenen dosyaların aslı | **Saklayın**: yeniden indekslemenin kaynağı |
-| `converted/` | Dönüştürülmüş Markdown | Evet |
+| `originals/` | Yüklenen dosyaların aslı | **Saklayın**: yeniden indekslemenin ve Markdown önizlemesinin kaynağı |
 | `memory/` | Karar hafızası | **Saklayın**: yalnızca yedekte vardır |
 | `srs/` | Gereksinim formatları ve yazılmış şartnameler | Saklayın |
 | `state.json` | Repo başına indekslenen commit, dal katmanları | Evet |
 | `logs/` | Sunucu ve kod motoru günlükleri | Evet |
 
 Yedek = `data/`, `.env` ve `repos.json` kopyası.
+
+Yer nasıl küçük kalır ([ADR-032](../decisions/ADR-032-storage.md)):
+- **Her vektör bir kez.** Vektörün kimliği model + metnin SHA-256 özetidir. Bir dal katmanındaki semboller ana
+  daldakiyle aynıysa katman yeni vektör eklemez, yalnızca referans (yaklaşık 100 bayt) ekler.
+- **int8 ve vektör başına ölçek.** Her boyut 1 bayt + vektör başına 4 bayt. Soru float32 kalır; benzerlik farkı
+  0,002'nin altındadır, eşikler (`BRAIN_CONCEPT_SIM`, `BRAIN_CONCEPT_CODE_SIM`) aynı anlamdadır.
+- **Silinen yer geri verilir.** Hiçbir indeksin kullanmadığı vektör, son kullanımından `BRAIN_VECTOR_CACHE_DAYS`
+  gün sonra silinir; SQLite dosyalarının boşalan sayfaları günde bir kez, bir dal katmanı kaldırılınca ve
+  **Re-index all** sonrasında diske geri verilir.
+- **Blobless klon** (`BRAIN_GIT_BLOBLESS`): eski dosya sürümleri indirilmez; sunucu desteklemiyorsa normal klon
+  yapılır ve günlüğe yazılır.
+- **Metnin tek kopyası.** Anahtar kelime indeksi metni ikinci kez saklamaz; dönüştürülmüş Markdown saklanmaz.
+- Eski biçimdeki bir `data/` klasörü ilk açılışta, API çağırmadan yeni biçime geçirilir.
+- Boyut raporu: `brain doctor`, **Overview** sayfasındaki *Storage* kartı ve `GET /api/storage`.
 
 ## 2.8 Tasarım ilkeleri
 1. **Metin analizi yetiyorsa model çağrılmaz.** İndeksleme ayrıştırıcılar, anahtar kelime indeksleri ve graf

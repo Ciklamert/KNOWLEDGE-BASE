@@ -59,8 +59,11 @@ follows. Full URLs work too; their credentials are chosen by comparing the URL w
 One entry and no sets. Every request covers it.
 
 ## 3. Multiple repositories and sets
-- Every repository is its own code-graph project (`data/cbm/<name>.db`) with its own code vectors
-  (`data/codevec/<name>.npz`). Repositories are indexed one after another.
+- Every repository is its own code-graph project (`data/cbm/<name>.db`) with its own code vector references in
+  the vector store (`data/vectors.db`; a vector shared with another repository or branch is stored once).
+  Repositories are indexed one after another. A server-managed repository is cloned blobless
+  (`BRAIN_GIT_BLOBLESS`, Repositories page): every commit, file contents only for what is checked out; a server that
+  refuses it gets a full clone.
 - A **set** is a named group of repositories (`"sets"` in `repos.json`, edited with checkboxes). The implicit set
   **`all`** contains every repository. A repository can belong to any number of sets.
 - Search, Ask, Enhance and the Requirements writer have a **Scope** combobox: one repository or one set
@@ -124,4 +127,5 @@ One update does:
 ## 6. Removing a repository
 Remove it in the editor (✕, then **Save repositories and sets**) or from `repos.json`. It leaves every set, so
 searches, agents and webhooks no longer use it. To free disk space, stop the server and delete
-`data/cbm/<name>.db`, `data/codevec/<name>.npz` and `data/repos/<name>/`.
+`data/cbm/<name>.db` and `data/repos/<name>/`; its code vectors no other repository uses are deleted by the
+daily clean-up after `BRAIN_VECTOR_CACHE_DAYS`.

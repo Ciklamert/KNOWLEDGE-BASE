@@ -118,7 +118,7 @@ def main():
         first = next(ev.iter_lines())
     check("live events stream", first.startswith("data: "), first)
     r = c.get("/api/docs/markdown", params={"name": "refund-policy.md"})
-    check("converted Markdown kept for preview", r.status_code == 200 and "Ödeme" in r.json()["markdown"], r.text[:120])
+    check("Markdown preview converted from the original", r.status_code == 200 and "Ödeme" in r.json()["markdown"], r.text[:120])
 
     # ---- search (no LLM)
     r = c.post("/api/search", json={"query": "charge customer invoice KDV"}).json()
