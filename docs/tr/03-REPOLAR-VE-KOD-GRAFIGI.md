@@ -104,6 +104,10 @@ Bir geliştirici `feature/x` dalında çalışırken AI-BRAIN ana dalı gösteri
 - `branch=feature/x` ile yapılan her arama, sor ve iyileştir isteği o repo için ana dal yerine katmanı kullanır.
 - Grafik yerel CPU'da tüm worktree'den kurulur (doğru çağrı ilişkileri). Vektörlerde yalnızca dalda değişen
   semboller API'ye gider.
+- `BRAIN_KEEP_CHECKOUTS=false` (varsayılan): sunucunun yönettiği klonlarda dosyalar diskte tutulmaz. İndeksleme
+  geçici bir worktree üzerinde yapılır ve ardından silinir; kaynak kod (`read`, `grep`, `symbol`, arama sonuçları)
+  indekslenen commit'ten doğrudan git'ten okunur. Böylece her repo ve her dal katmanı için ayrı bir kopya yerine
+  repo başına yalnızca git nesneleri ve kod grafiği kalır (çok sayıda mikroservis için büyük kazanç).
 
 **Katmanlar kendiliğinden temizlenir** (üç katman):
 1. **Webhook:** dal silinince hemen. GitLab'da "Delete source branch" ile birleştirilen MR'ın kaynak dalı da silinir.

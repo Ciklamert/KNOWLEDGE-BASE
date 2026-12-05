@@ -25,7 +25,10 @@ The script exits with the number of failures. It checks:
   without a text copy ranks exactly like one with it (BM25, also after deletes), the Markdown preview converted
   again from the original; int8 vectors against float32 (cosine error, top-10 overlap, concept-to-concept
   similarity); a data folder of the earlier format migrated without API calls; a database shrinking after deletes;
-  a blobless clone with every commit, and a full clone when partial clone is refused;
+  a blobless clone with every commit, and a full clone when partial clone is refused; a repository without
+  checked-out files (a clone with files converted, the index run on a temporary worktree that is removed, `read`,
+  `symbols` and `grep` from git at the indexed commit, paths outside the tree refused, a branch overlay without a
+  worktree reading its own commit, a new clone checking nothing out);
 - pictures: a tiny picture is skipped, OCR reads a picture when the vision call fails, the vision description
   replaces the OCR text later, the same picture in another document costs no call, the hourly vision budget;
 - document conversion: Word, HTML, CSV and code to Markdown, tables as Markdown tables; binary files rejected; a Word file without an

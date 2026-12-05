@@ -117,7 +117,9 @@ format → IDs numbered, appendix added, saved under `data/srs/output/`. Details
 A webhook, a git hook after a pull, a pull noticed in a local checkout, a button, the CLI, MCP `sync_repo`, start-up
 or the daily schedule calls `repos.request_sync`, which starts the update at once; a request that arrives while the
 same repository is being updated makes that update run once more when it finishes. The job brings the checkout to
-the tracked branch (server-managed clone, blobless when `BRAIN_GIT_BLOBLESS=true`: `fetch` + `checkout -B` + `reset --hard`; local checkout: `pull --ff-only`
+the tracked branch (server-managed clone, blobless when `BRAIN_GIT_BLOBLESS=true`: `fetch`, and without
+`BRAIN_KEEP_CHECKOUTS` no checked-out files: the index runs on a temporary worktree that is removed afterwards,
+[ADR-033](decisions/ADR-033-no-checkouts.md); local checkout: `pull --ff-only`
 only when clean and on the tracked branch), runs the code engine's incremental index, updates the multilingual code
 vectors of changed symbols, records the indexed commit in `data/state.json`, and removes branch overlays whose branch
 no longer exists on the server (`git ls-remote --heads`). Overlays also go when a webhook reports the branch
@@ -157,8 +159,8 @@ Everything lives under `BRAIN_DATA_DIR` (default `data/` in the install folder).
 | Path | Contents | Safe to delete? |
 |---|---|---|
 | `cbm/<project>.db` | code graph, BM25 index and local code vectors per repository or branch overlay (the code engine's own files) | yes: rebuilt by the next sync |
-| `repos/<name>/` | server-managed clones (blobless: every commit, file contents only for what is checked out) | yes: cloned again |
-| `worktrees/<repo>--<branch>/` | branch overlay checkouts (they share their clone's git objects) | remove overlays in the UI first |
+| `repos/<name>/` | server-managed clones (blobless: every commit, file contents only for the indexed commits; only `.git` unless `BRAIN_KEEP_CHECKOUTS`) | yes: cloned again |
+| `worktrees/<project>/` | temporary worktrees while a repository or branch overlay is indexed; overlay checkouts kept only with `BRAIN_KEEP_CHECKOUTS` (they share their clone's git objects) | remove overlays in the UI first |
 | `docs/docs.db` | the document engine: passages (texts over 200 bytes zlib-compressed), keyword index (no copy of the text), concepts, links, references to the passage and concept vectors | yes, if `originals/` is kept: **Re-index all** rebuilds it |
 | `docs/assets/` | the pictures of each document | with `docs.db` |
 | `vectors.db` | the vector store: every embedding once (model + text → int8 vector) and the references of every index (passages, concepts, code of each repository and overlay) | yes: every vector is embedded again by the API (the indexes notice the missing references) |

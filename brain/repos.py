@@ -2,7 +2,9 @@
 
 A repository (repos.json) is either
   * server-managed: it has a git `url`; the server clones it into data/repos/<name>, follows its tracked
-    branch (default `main`) with `fetch` + `reset --hard`, and nobody edits that clone; or
+    branch (default `main`) with `fetch`, and nobody edits that clone. Unless BRAIN_KEEP_CHECKOUTS is set, the
+    clone has no checked-out files: each update indexes a temporary worktree (data/worktrees/<project>) and removes
+    it, and source text is read from the object store at the indexed commit (source.py); or
   * local: it has a `path` to an existing checkout; the server only fast-forwards it when it is clean and on
     the tracked branch, and otherwise indexes it as it is.
 Repositories belong to any number of named sets; every search/ask/enhance can be limited to one set.
@@ -15,6 +17,7 @@ the main it derives from (`base`).
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -151,11 +154,17 @@ def _rmtree(p: Path) -> None:
     shutil.rmtree(p, onexc=lambda fn, path, _e: (os.chmod(path, stat.S_IWRITE), fn(path)))
 
 
+def keep_checkouts() -> bool:
+    return bool(cfg.get("BRAIN_KEEP_CHECKOUTS"))
+
+
 def clone(r: dict, root: Path, branch: str, log) -> None:
     """Clone the tracked branch. BRAIN_GIT_BLOBLESS: a partial clone (--filter=blob:none) has every commit and tree
     but fetches file contents only for the commits checked out (main and the overlay worktrees, which share its
-    object store); later fetches keep the filter. A server that refuses partial clone gets a full clone."""
-    args = ["clone", "--branch", branch, "--single-branch", "--no-tags", remote(r), str(root)]
+    object store); later fetches keep the filter. A server that refuses partial clone gets a full clone.
+    Without BRAIN_KEEP_CHECKOUTS the clone checks nothing out (--no-checkout)."""
+    args = ["clone", "--branch", branch, "--single-branch", "--no-tags",
+            *([] if keep_checkouts() else ["--no-checkout"]), remote(r), str(root)]
     if cfg.get("BRAIN_GIT_BLOBLESS"):
         log(f"cloning {r['name']} ({branch}, blobless)")
         if root.exists():
@@ -182,8 +191,14 @@ def update_checkout(r: dict, log) -> Path:
             log(f"fetching {r['name']} ({branch})")
             git(root, "remote", "set-url", "origin", remote(r), timeout=60)
             git(root, "fetch", "--prune", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", url=remote(r), repo=r)
-            git(root, "checkout", "-B", branch, f"origin/{branch}", timeout=120)
-            git(root, "reset", "--hard", f"origin/{branch}", timeout=120)
+            if keep_checkouts():
+                git(root, "checkout", "-B", branch, f"origin/{branch}", timeout=120)
+                git(root, "reset", "--hard", f"origin/{branch}", timeout=120)
+            else:
+                git(root, "update-ref", f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", timeout=60)
+                git(root, "symbolic-ref", "HEAD", f"refs/heads/{branch}", timeout=60)
+        if not keep_checkouts():
+            empty_checkout(root, log)
         return root
     if not root.is_dir():
         raise RuntimeError(f"{r['name']}: path not found: {root}")
@@ -202,6 +217,58 @@ def update_checkout(r: dict, log) -> Path:
     return root
 
 
+def empty_checkout(root: Path, log=lambda m, p=None: None) -> int:
+    """Remove the checked-out files of a server-managed clone (only .git stays) and empty its index, so the clone
+    is an object store. A clone made with BRAIN_KEEP_CHECKOUTS=true is converted this way. Returns entries removed."""
+    gone = [p for p in root.iterdir() if p.name != ".git"]
+    for p in gone:
+        _rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink(missing_ok=True)
+    if (root / ".git" / "index").exists():
+        git(root, "read-tree", "--empty", timeout=60)
+    if gone:
+        log(f"{root.name}: checked-out files removed; source is read from git")
+    return len(gone)
+
+
+@contextlib.contextmanager
+def materialize(r: dict, root: Path, ref: str, project: str, log):
+    """A folder with the files of `ref` to index. With checked-out files kept (or a local repository) that is the
+    checkout itself for the main project. Otherwise a detached worktree at data/worktrees/<project> (a stable path,
+    so the code engine sees the same root every time) that is removed again afterwards; overlays always use one,
+    and keep it only with BRAIN_KEEP_CHECKOUTS."""
+    keep = keep_checkouts() or not managed(r)
+    if not ref and keep:
+        yield root
+        return
+    wt = cfg.path("worktrees") / project
+    url = remote(r) or git(root, "remote", "get-url", "origin", timeout=30)
+    if wt.exists():
+        try:
+            git(root, "worktree", "remove", "--force", str(wt), timeout=120)
+        except RuntimeError:
+            _rmtree(wt)
+    git(root, "worktree", "prune", timeout=60)
+    # url/repo: in a blobless clone the checkout fetches the blobs it lacks, with the repository's credentials
+    git(root, "worktree", "add", "--detach", "--force", str(wt), ref or "HEAD", timeout=600, url=url, repo=r)
+    try:
+        yield wt
+    finally:
+        if not keep:
+            drop_worktree(root, wt)
+
+
+def drop_worktree(root: Path, wt: Path) -> None:
+    try:
+        git(root, "worktree", "remove", "--force", str(wt), timeout=120)
+    except RuntimeError:
+        if wt.exists():
+            _rmtree(wt)
+        try:
+            git(root, "worktree", "prune", timeout=60)
+        except RuntimeError:
+            pass
+
+
 # ---------------------------------------------------------------- sync (update + index)
 def sync_repo(name: str, job: jobs.Job | None = None) -> dict:
     r = repo(name)
@@ -210,18 +277,19 @@ def sync_repo(name: str, job: jobs.Job | None = None) -> dict:
     try:
         root = update_checkout(r, log)
         commit = head(root) if (root / ".git").exists() else ""
-        res = providers.code().index(r["name"], str(root), log)
-        info = {"commit": commit, "indexed_at": time.time(), "seconds": round(time.time() - t0, 1),
-                "project": res.get("project", r["name"]), "nodes": res.get("nodes"), "edges": res.get("edges"),
-                "error": None}
-        info["vectors"] = _vectors(info["project"], log)
-        try:
-            from . import memory
-            stale = memory.check_stale(r["name"], root)
-            if stale:
-                log(f"{r['name']}: {stale} memory(ies) point at code that no longer exists")
-        except Exception as exc:
-            log(f"{r['name']}: memory check skipped: {exc}")
+        with materialize(r, root, "", r["name"], log) as tree:
+            res = providers.code().index(r["name"], str(tree), log)
+            info = {"commit": commit, "indexed_at": time.time(), "seconds": round(time.time() - t0, 1),
+                    "project": res.get("project", r["name"]), "nodes": res.get("nodes"), "edges": res.get("edges"),
+                    "error": None}
+            info["vectors"] = _vectors(info["project"], log)   # reads the symbols' text while the files are there
+            try:
+                from . import memory
+                stale = memory.check_stale(r["name"], tree)
+                if stale:
+                    log(f"{r['name']}: {stale} memory(ies) point at code that no longer exists")
+            except Exception as exc:
+                log(f"{r['name']}: memory check skipped: {exc}")
     except Exception as exc:
         _save_state(lambda d: d["repos"].setdefault(name, {}).update(error=str(exc), failed_at=time.time()))
         raise
@@ -420,18 +488,15 @@ def index_branch(name: str, branch: str, log, base: str | None = None) -> dict:
     url = remote(r) or git(root, "remote", "get-url", "origin", timeout=30)
     log(f"fetching branch {branch}")
     git(root, "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", url=url, repo=r)
-    wt = cfg.path("worktrees") / f"{r['name']}--{slug(branch)}"
-    if wt.exists():
-        git(root, "worktree", "remove", "--force", str(wt), timeout=120)
-    git(root, "worktree", "prune", timeout=60)
-    git(root, "worktree", "add", "--detach", "--force", str(wt), f"origin/{branch}", timeout=600)
-    res = providers.code().index(f"{r['name']}--{slug(branch)}", str(wt), log)
-    is_main = branch in r.get("mains", [])
-    info = {"repo": r["name"], "branch": branch, "project": res.get("project"), "commit": head(wt),
-            "path": str(wt), "indexed_at": time.time(), "main": is_main,
-            "base": None if is_main else (base if base in mains(r) else base_of(r, branch, root, url))}
-    _save_state(lambda d: d["branches"].__setitem__(f"{r['name']}@{branch}", info))
-    _vectors(info["project"], log)   # after the state: the vectors are filed under the overlay's repository and branch
+    project = f"{r['name']}--{slug(branch)}"
+    with materialize(r, root, f"origin/{branch}", project, log) as wt:
+        res = providers.code().index(project, str(wt), log)
+        is_main = branch in r.get("mains", [])
+        info = {"repo": r["name"], "branch": branch, "project": res.get("project"), "commit": head(wt),
+                "path": str(wt), "indexed_at": time.time(), "main": is_main,
+                "base": None if is_main else (base if base in mains(r) else base_of(r, branch, root, url))}
+        _save_state(lambda d: d["branches"].__setitem__(f"{r['name']}@{branch}", info))
+        _vectors(info["project"], log)   # after the state: the vectors are filed under the overlay's repository and branch
     return info
 
 
@@ -445,10 +510,8 @@ def remove_branch(name: str, branch: str) -> None:
         codevec.remove(info["project"])
     finally:
         r = repo(name)
-        try:
-            git(checkout(r), "worktree", "remove", "--force", info["path"], timeout=120)
-        except RuntimeError:
-            shutil.rmtree(info["path"], ignore_errors=True)
+        if Path(info["path"]).exists():
+            drop_worktree(checkout(r), Path(info["path"]))
         _save_state(lambda d: d["branches"].pop(key, None))
         storage.vacuum()
 

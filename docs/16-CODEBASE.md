@@ -247,11 +247,21 @@ planner `PLAN` (one of each, no modes); the user's formats (`templates`, `get_te
 the sections to write per capability) → one part per capability → the other sections → placeholders, numbering and
 appendix → `data/srs/output/<timestamp>-<title>.md` plus a `.json` with metadata. There is no built-in format.
 
+## 14b. brain/source.py
+Source text of indexed code with or without files on disk ([ADR-033](decisions/ADR-033-no-checkouts.md)): `where()`
+(clone and indexed commit of a server-managed project, from `data/state.json`, cached by its modification time),
+`lines()` / `files()` (from the indexed folder when it has the file, else one `git cat-file --batch` for many files;
+a small LRU cache; `GIT_NO_LAZY_FETCH` so a read never goes to the server), `grep()` (`git grep` at the indexed
+commit, binary files skipped). Used by `codebase_memory.read_lines()`, `read()`, `symbols()` and, for a project
+without files on disk, `grep()` (`_git_grep()` names the innermost symbol around each match from the graph).
+
 ## 15. brain/repos.py
 Registry and sets (the implicit set `all`), `resolve_scope()` (a branch overlay replaces its repository when
 `branch` matches), `git()` (token as an `http.extraHeader`, `GIT_TERMINAL_PROMPT=0`, no console window on
 Windows, credentials masked in errors, `BRAIN_GIT_TIMEOUT`), `clone()` (blobless with `BRAIN_GIT_BLOBLESS`, a full
-clone when the server refuses), `update_checkout()`, `sync_repo()` (update, index,
+clone when the server refuses; `--no-checkout` without `BRAIN_KEEP_CHECKOUTS`), `update_checkout()` (`fetch`, then
+`reset --hard` or, without checked-out files, `update-ref` + `empty_checkout()`), `materialize()` (the folder to index:
+the checkout, or a temporary worktree `data/worktrees/<project>` removed afterwards), `sync_repo()` (update, index,
 code vectors, stale memories, state), `sync_all()` (one at a time), `request_sync()` (starts at once; a request during a running
 update makes it run once more), `watch_local()` (re-indexes local checkouts whose tracked branch moved), `refresh_stale()` and `due()` (every
 repository at least every `BRAIN_SYNC_INTERVAL_MINUTES`, 24 hours by default),
@@ -304,7 +314,7 @@ page on every server event), `style.css` (light and dark colour tokens, responsi
 ## 21. tests/ and tools/
 `tests/mock_openai.py` (a fake corporate API: embeddings, tool calls, plans, picture descriptions), `tests/smoke_test.py` (the end-to-end test), `tests/test_static.py`
 (the static checks), `tests/test_storage.py` (vector store, int8 precision, migration, keyword index, vacuum,
-blobless clones; also run by the static checks) ([15](15-TESTING.md)); `tools/gen_config.py` (writes `.env.example` and
+blobless clones, repositories without checked-out files; also run by the static checks) ([15](15-TESTING.md)); `tools/gen_config.py` (writes `.env.example` and
 `docs/03-CONFIGURATION.md` from the schema; `--check` mode is used by the static test).
 
 ## 22. integrations/

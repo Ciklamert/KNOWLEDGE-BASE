@@ -241,7 +241,7 @@ def run(check, tmp: Path) -> None:
     real_remote, repos.remote = repos.remote, lambda _r: _r["url"]
     msgs = []
     try:
-        cfg.update({"BRAIN_GIT_BLOBLESS": "true"})
+        cfg.update({"BRAIN_GIT_BLOBLESS": "true", "BRAIN_KEEP_CHECKOUTS": "true"})
         root = tmp / "blob-clone"
         repos.clone(r, root, "main", lambda m, p=None: msgs.append(m))
         check("blobless clone: partial clone with every commit (drift counts work)",
@@ -257,7 +257,107 @@ def run(check, tmp: Path) -> None:
               any("partial clone refused" in m for m in msgs) and g(root, "rev-list", "--count", "HEAD") == "3", msgs)
     finally:
         repos.remote = real_remote
-        cfg.update({"BRAIN_GIT_BLOBLESS": "true"})
+        cfg.update({"BRAIN_GIT_BLOBLESS": "true", "BRAIN_KEEP_CHECKOUTS": "false"})
+
+    checkout_free(check, tmp, g)
+
+
+def checkout_free(check, tmp: Path, g) -> None:
+    """Server-managed repositories without checked-out files: index a temporary worktree, remove it, read source
+    and grep from git at the indexed commit; a clone with files is converted; branch overlays keep no files."""
+    from brain import repos, source
+    from brain import settings as cfg
+    from brain import providers
+    from brain.providers import codebase_memory as cbm
+    origin, work = tmp / "svc-origin.git", tmp / "svc-work"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True, capture_output=True)
+    commit = lambda msg: [g(work, "-c", "user.email=t@t", "-c", "user.name=t", *a) for a in (["add", "-A"], ["commit", "-qm", msg])]
+    (work / "pkg").mkdir()
+    (work / "pkg" / "billing.py").write_text("def compute_invoice(total):\n    tax = total * 0.2  # KDV_RATE\n"
+                                              "    return total + tax\n", encoding="utf-8")
+    (work / "README.md").write_text("billing service\n", encoding="utf-8")
+    commit("main")
+    g(work, "push", "-q", "origin", "HEAD:main")
+    g(work, "checkout", "-q", "-b", "feature")
+    (work / "pkg" / "billing.py").write_text("def compute_invoice(total):\n    tax = total * 0.18  # KDV_RATE\n"
+                                              "    return total + tax\n", encoding="utf-8")
+    commit("feature")
+    g(work, "push", "-q", "origin", "feature")
+    g(origin, "config", "uploadpack.allowFilter", "true")
+    r = cfg.normalize_repo({"name": "svc", "url": origin.resolve().as_uri(), "branch": "main"})
+    seen = {}
+
+    class Fake(cbm.Provider):
+        """The code engine without its binary: records what it was given and writes a minimal graph."""
+        def index(self, project, path, log=lambda m, p=None: None):
+            p = Path(path)
+            seen[project] = (p, (p / "pkg" / "billing.py").is_file())
+            db = self.cache_dir / f"{project}.db"
+            db.unlink(missing_ok=True)
+            c = sqlite3.connect(db)
+            c.execute("CREATE TABLE projects(name, root_path, indexed_at)")
+            c.execute("CREATE TABLE nodes(id INTEGER PRIMARY KEY, project, label, name, qualified_name, file_path, "
+                      "start_line, end_line, properties)")
+            c.execute("INSERT INTO projects VALUES (?, ?, 0)", (project, str(p)))
+            c.execute("INSERT INTO nodes VALUES (1, ?, 'Function', 'compute_invoice', 'pkg.billing.compute_invoice', "
+                      "'pkg/billing.py', 1, 3, '{}')", (project,))
+            c.commit()
+            c.close()
+            return {"project": project, "nodes": 1, "edges": 0}
+
+        def remove(self, project):
+            (self.cache_dir / f"{project}.db").unlink(missing_ok=True)
+
+    fake = Fake()
+    saved = (repos.remote, repos.repo, repos.all_repos, providers.code, cfg.get("BRAIN_CODE_VECTORS"))
+    repos.remote, repos.repo = (lambda _r: _r["url"]), (lambda n: r if n == "svc" else (_ for _ in ()).throw(KeyError(n)))
+    repos.all_repos, providers.code = (lambda: [r]), (lambda: fake)
+    try:
+        cfg.update({"BRAIN_CODE_VECTORS": "local", "BRAIN_KEEP_CHECKOUTS": "true"})
+        root = repos.checkout(r)
+        repos.update_checkout(r, lambda m, p=None: None)
+        had_files = (root / "pkg" / "billing.py").is_file()
+        cfg.update({"BRAIN_KEEP_CHECKOUTS": "false"})
+        info = repos.sync_repo("svc")
+        tree, present = seen["svc"]
+        check("no checkout: a clone with files is converted, only .git stays",
+              had_files and [p.name for p in root.iterdir()] == [".git"], list(root.iterdir()))
+        check("no checkout: indexed from a temporary worktree that is removed afterwards",
+              present and tree != root and not tree.exists() and info["commit"] == g(root, "rev-parse", "HEAD"),
+              (tree, present))
+        full = fake.read("svc", "pkg/billing.py")
+        check("no checkout: read, read_lines and symbols come from git at the indexed commit",
+              "0.2" in full["text"] and full["total_lines"] == 3
+              and "KDV_RATE" in fake.read_lines("svc", "pkg/billing.py", 2, 2)
+              and "return total + tax" in fake.symbols("svc")[0]["text"], full)
+        hits = fake.grep("svc", "KDV_RATE")
+        check("no checkout: grep runs git grep at the commit and names the enclosing symbol",
+              hits.startswith("results: 1") and "compute_invoice Function 1-3" in hits and "2: tax" in hits
+              and fake.grep("svc", "README", mode="files") == "" and "README.md" in fake.grep("svc", "billing", mode="files")
+              and fake.grep("svc", "nothing-like-this") == "", hits)
+        try:
+            fake.read("svc", "../svc-origin.git/config")
+            escaped = True
+        except KeyError:
+            escaped = False
+        check("no checkout: paths outside the indexed tree are refused", not escaped)
+        b = repos.index_branch("svc", "feature", lambda m, p=None: None)
+        check("no checkout: a branch overlay keeps no worktree and reads its own commit",
+              not Path(b["path"]).exists() and "0.18" in fake.read_lines(b["project"], "pkg/billing.py", 2, 2)
+              and "0.2 " in fake.read_lines("svc", "pkg/billing.py", 2, 2) + " "
+              and "0.18" in fake.grep(b["project"], "KDV_RATE"), b)
+        repos.remove_branch("svc", "feature")
+        check("no checkout: removing an overlay without a worktree works",
+              "svc@feature" not in repos.state()["branches"] and source.where(b["project"]) is None)
+        repos._rmtree(root)
+        repos.sync_repo("svc")
+        check("no checkout: a new clone checks nothing out (blobless) and its source is read from git",
+              [p.name for p in root.iterdir()] == [".git"] and g(root, "config", "--get", "remote.origin.promisor") == "true"
+              and "0.2" in fake.read_lines("svc", "pkg/billing.py", 2, 2), list(root.iterdir()))
+    finally:
+        repos.remote, repos.repo, repos.all_repos, providers.code = saved[:4]
+        cfg.update({"BRAIN_CODE_VECTORS": saved[4], "BRAIN_KEEP_CHECKOUTS": "false"})
 
 
 if __name__ == "__main__":

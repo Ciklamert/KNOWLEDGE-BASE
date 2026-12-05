@@ -10,6 +10,8 @@ How this provider uses it:
   indexing  `codebase-memory-mcp cli index_repository` in a separate process, so a long index never blocks
             queries; incremental by content hash
   UI        read-only SQL on the project database (graph overview, neighbourhoods, node details)
+  source    file text from the indexed folder, or from the clone's object store when that folder was a temporary
+            worktree (brain/source.py); grep then runs `git grep` at the indexed commit
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import time
 from pathlib import Path
 
 from .. import settings as cfg
+from .. import source
 from . import CodeGraph
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -257,14 +260,8 @@ class Provider(CodeGraph):
         root = self._root(project)
         if not root or not rel or rel.startswith("<"):
             return ""
-        fp = (root / rel).resolve()
-        if root.resolve() not in fp.parents:  # never read outside the indexed tree
-            return ""
-        try:
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                return "\n".join(f.read().splitlines()[max(0, a - 1):b])
-        except OSError:
-            return ""
+        lines = source.lines(project, root, rel)   # never reads outside the indexed tree or commit
+        return "\n".join(lines[max(0, a - 1):b]) if lines else ""
 
     # ---------------------------------------------------------------- search
     @staticmethod
@@ -334,14 +331,9 @@ class Provider(CodeGraph):
                            (limit,)).fetchall()
         con.close()
         root = self._root(project)
-        files: dict[str, list[str]] = {}
+        files = source.files(project, root, [r["file_path"] for r in rows]) if root else {}
         out = []
         for r in rows:
-            if root and r["file_path"] not in files:
-                try:
-                    files[r["file_path"]] = (root / r["file_path"]).read_text(encoding="utf-8", errors="replace").splitlines()
-                except OSError:
-                    files[r["file_path"]] = []
             lines = files.get(r["file_path"], [])
             props = json.loads(r["properties"] or "{}")
             head = "\n".join(lines[max(0, (r["start_line"] or 1) - 1):min(r["end_line"] or 0, (r["start_line"] or 1) + 24)])
@@ -423,10 +415,10 @@ class Provider(CodeGraph):
         root = self._root(project)
         if not root:
             raise KeyError(f"code project not indexed: {project}")
-        fp = (root / path).resolve()
-        if root.resolve() not in fp.parents or not fp.is_file():
+        path = path.replace("\\", "/").removeprefix("./")
+        lines = source.lines(project, root, path)
+        if lines is None:
             raise KeyError(f"no file {path} in {project}")
-        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
         start = max(1, int(start or 1))
         end = min(len(lines), int(end or start + 199), start + 399)
         return {"project": project, "path": path, "start": start, "end": end, "total_lines": len(lines),
@@ -435,7 +427,11 @@ class Provider(CodeGraph):
     def grep(self, project: str, pattern: str, regex: bool = False, file_pattern: str | None = None, limit: int = 30,
              mode: str = "matches", path: str | None = None) -> str:
         """Graph-ranked text / regex search over the indexed source (the code engine's search_code).
-        mode: files (paths only, cheapest) | matches (symbols with matching lines) | full (bounded source)."""
+        mode: files (paths only, cheapest) | matches (symbols with matching lines) | full (bounded source).
+        A project indexed from a temporary worktree is searched with `git grep` at its indexed commit."""
+        root = self._root(project)
+        if root is not None and not root.is_dir() and source.where(project):
+            return self._git_grep(project, pattern, regex, file_pattern, limit, mode, path)
         args = {"pattern": pattern, "project": project, "regex": bool(regex), "limit": limit,
                 "mode": {"files": "files", "full": "full"}.get(mode, "compact"),
                 "max_output_tokens": cfg.get("BRAIN_TOOL_MAX_TOKENS")}
@@ -445,6 +441,55 @@ class Provider(CodeGraph):
             args["path_filter"] = path
         text = tidy(self.mcp.call("search_code", args, cfg.get("CBM_QUERY_TIMEOUT"))[0])
         return "" if re.search(r"^(?:results|files): 0\b", text, flags=re.M) else text
+
+    def _git_grep(self, project: str, pattern: str, regex: bool, file_pattern: str | None, limit: int, mode: str,
+                  path: str | None) -> str:
+        """grep for a project without files on disk: matching lines from `git grep`, each with the innermost
+        symbol around it (from the graph), in the shape of the code engine's answer."""
+        import fnmatch
+        found = source.grep(project, pattern, regex, path, limit=max(200, limit * 20)) or []
+        if file_pattern:
+            fp = file_pattern.replace("**/", "")
+            found = [m for m in found if fnmatch.fnmatch(m[0], file_pattern) or fnmatch.fnmatch(m[0], fp)
+                     or fnmatch.fnmatch(m[0].rsplit("/", 1)[-1], fp)]
+        if not found:
+            return ""
+        if mode == "files":
+            paths = list(dict.fromkeys(m[0] for m in found))
+            more = len(paths) > limit
+            return "\n".join([f"files: {min(len(paths), limit)}", *paths[:limit]] + (["has_more: true"] if more else []))
+        con = self._db(project)
+        lab = ",".join("?" * len(self.SYMBOL_LABELS))
+        groups: dict = {}
+        for rel, n, text in found:
+            sym = con.execute(f"""SELECT name, label, qualified_name, start_line, end_line FROM nodes
+                WHERE file_path=? AND start_line<=? AND end_line>=? AND label IN ({lab})
+                ORDER BY end_line - start_line LIMIT 1""", (rel, n, n, *self.SYMBOL_LABELS)).fetchone()
+            key = (rel, sym["qualified_name"] if sym else None)
+            if key not in groups:
+                if len(groups) >= limit:
+                    groups["more"] = True
+                    break
+                groups[key] = {"rel": rel, "sym": sym, "lines": []}
+            groups[key]["lines"].append((n, text))
+        con.close()
+        more = groups.pop("more", False)
+        budget = cfg.get("BRAIN_TOOL_MAX_TOKENS") * 4
+        out = [f"results: {len(groups)}"]
+        for g in groups.values():
+            s = g["sym"]
+            out.append(f"{g['rel']}" + (f"  {s['name']} {s['label']} {s['start_line']}-{s['end_line']} {s['qualified_name']}"
+                                        if s else ""))
+            out += [f"  {n}: {t.strip()[:200]}" for n, t in g["lines"][:5]]
+            if mode == "full" and s:
+                out.append("```\n" + self.read_lines(project, g["rel"], s["start_line"],
+                                                     min(s["end_line"], s["start_line"] + 60)) + "\n```")
+            if sum(len(x) + 1 for x in out) > budget:
+                more = True
+                break
+        if more:
+            out.append("has_more: true")
+        return "\n".join(out)
 
     def relations(self, hits: list[dict], limit: int = 30) -> list[dict]:
         out, by_proj = [], {}

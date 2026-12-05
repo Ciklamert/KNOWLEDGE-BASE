@@ -92,7 +92,8 @@ documents under **Documents** and connect your agents (`brain connect`). The ful
 
 - Windows 10/11 or Windows Server 2019+ (x64), or Linux x86-64 with glibc 2.17+.
 - Python 3.13 and git. All Python packages are bundled in `wheels/` (42 wheels, about 80 MB).
-- 4 CPU cores, 8 GB RAM (16 GB for large monorepos), 10 GB disk plus three times the size of the source code.
+- 4 CPU cores, 8 GB RAM (16 GB for large monorepos), 10 GB disk plus about twice the size of the source code
+  (server-managed clones keep no checked-out files unless `BRAIN_KEEP_CHECKOUTS=true`).
 - An OpenAI-compatible chat model and embedding model reachable from the server; a vision model is optional
   (without it, or when it is slow, the optional local OCR in `wheels/ocr/` reads pictures and scans).
 

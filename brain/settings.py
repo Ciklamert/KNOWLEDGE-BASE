@@ -172,6 +172,11 @@ SCHEMA: list[Setting] = [
       "Clone server-managed repositories without old file versions (git partial clone, --filter=blob:none): every "
       "commit is there, file contents only for what is checked out. A server that refuses it gets a full clone. "
       "Applies to new clones.", "bool"),
+    S("BRAIN_KEEP_CHECKOUTS", "false", "Git servers",
+      "Keep the checked-out files of server-managed repositories and branch overlays. false: a clone is only git's "
+      "object store; each update indexes a temporary worktree and removes it, and source text and grep are read from "
+      "git at the indexed commit (one copy of the source per repository instead of one per repository and branch). "
+      "An existing clone loses its files at its next update. Local-path repositories are never touched.", "bool"),
     S("BRAIN_GITLAB_URL", "", "Git servers",
       "Corporate GitLab base URL, e.g. https://gitlab.corp.local. Repositories can then be written as gitlab:group/project."),
     S("BRAIN_GITLAB_USER", "", "Git servers", "User for HTTPS clone/fetch from BRAIN_GITLAB_URL (any name works with a token)."),

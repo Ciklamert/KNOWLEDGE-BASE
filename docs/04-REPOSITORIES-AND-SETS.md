@@ -62,8 +62,10 @@ One entry and no sets. Every request covers it.
 - Every repository is its own code-graph project (`data/cbm/<name>.db`) with its own code vector references in
   the vector store (`data/vectors.db`; a vector shared with another repository or branch is stored once).
   Repositories are indexed one after another. A server-managed repository is cloned blobless
-  (`BRAIN_GIT_BLOBLESS`, Repositories page): every commit, file contents only for what is checked out; a server that
-  refuses it gets a full clone.
+  (`BRAIN_GIT_BLOBLESS`, Repositories page): every commit, file contents only for the indexed commits; a server that
+  refuses it gets a full clone. Without `BRAIN_KEEP_CHECKOUTS` a repository costs its git objects and its code graph,
+  and a branch overlay only its code graph (no worktree): with many small services (microservices) that is about
+  one copy of the source in all instead of one per repository and per branch.
 - A **set** is a named group of repositories (`"sets"` in `repos.json`, edited with checkboxes). The implicit set
   **`all`** contains every repository. A repository can belong to any number of sets.
 - Search, Ask, Enhance and the Requirements writer have a **Scope** combobox: one repository or one set
@@ -95,7 +97,11 @@ newest commit is always indexed.
 
 One update does:
 1. **Server-managed clone**: clone on first use (`--single-branch`, no tags), afterwards `fetch` the tracked
-   branch, `checkout -B <branch> origin/<branch>`, `reset --hard origin/<branch>`. **Local checkout**: `pull
+   branch. By default (`BRAIN_KEEP_CHECKOUTS=false`) the clone keeps no checked-out files: the branch is checked
+   out into a temporary worktree (`data/worktrees/<name>`) for the index and removed again, and `read`, `grep`,
+   `symbol` and search results read the source from git at the indexed commit
+   ([ADR-033](decisions/ADR-033-no-checkouts.md)). With `BRAIN_KEEP_CHECKOUTS=true`: `checkout -B <branch>
+   origin/<branch>`, `reset --hard origin/<branch>`, and the index runs on the clone. **Local checkout**: `pull
    --ff-only` only when it is clean and on the tracked branch; otherwise it is indexed as it is and the job says
    why.
 2. Incremental index by the code engine (file content hashes): after a typical merge it takes seconds.

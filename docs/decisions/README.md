@@ -37,3 +37,4 @@ Each record states the context, the decision, the alternatives considered and th
 | [ADR-030](ADR-030-api-economy-branches-pictures.md) | Never pay the slow API twice; branch overlays that clean themselves up; pictures with an OCR fallback |
 | [ADR-031](ADR-031-several-main-branches.md) | Several main branches per repository; a branch is compared with the main it derives from |
 | [ADR-032](ADR-032-storage.md) | Every vector once, int8 with its own scale, one copy of every text, space given back |
+| [ADR-033](ADR-033-no-checkouts.md) | No checked-out files: index a temporary worktree, read source from git |

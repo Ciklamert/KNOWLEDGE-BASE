@@ -145,6 +145,7 @@ Repositories and repository sets live in `repos.json` (another file: `BRAIN_REPO
 |---|---|---|---|
 | `BRAIN_GIT_TIMEOUT` | `900` | live | Seconds for one git clone/fetch. |
 | `BRAIN_GIT_BLOBLESS` | `true` | live | Clone server-managed repositories without old file versions (git partial clone, --filter=blob:none): every commit is there, file contents only for what is checked out. A server that refuses it gets a full clone. Applies to new clones. |
+| `BRAIN_KEEP_CHECKOUTS` | `false` | live | Keep the checked-out files of server-managed repositories and branch overlays. false: a clone is only git's object store; each update indexes a temporary worktree and removes it, and source text and grep are read from git at the indexed commit (one copy of the source per repository instead of one per repository and branch). An existing clone loses its files at its next update. Local-path repositories are never touched. |
 | `BRAIN_GITLAB_URL` | (empty) | live | Corporate GitLab base URL, e.g. https://gitlab.corp.local. Repositories can then be written as gitlab:group/project. |
 | `BRAIN_GITLAB_USER` | (empty) | live | User for HTTPS clone/fetch from BRAIN_GITLAB_URL (any name works with a token). |
 | `BRAIN_GITLAB_TOKEN` | (empty) | live | GitLab personal/project access token with read_repository. Secret: never shown by the UI. |
